@@ -1,0 +1,7 @@
+.vscode
+.clang-format
+.clangd
+
+build
+# used for storing gltf scenes for testing
+asset
