@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <limits>
 
 #include <sycl/access/access.hpp>
 #include <sycl/accessor.hpp>
@@ -28,7 +27,7 @@ class GreedyScheduler {
     sycl::host_accessor<Candidate, 1, sycl::access_mode::read> candidates{
       state.candidates_
     };
-    const int32_t capacity = kConfig.PageCapacity(node_cnt_);
+    const int32_t capacity = PageCapacity(kConfig, node_cnt_);
     const int32_t pages = 1 + (node_cnt_ - 1) / capacity;
     std::vector<int32_t> page_request_cnt(pages), last_ray(pages, -1);
     // CPU compaction preserves the input ordering by ray.

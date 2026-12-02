@@ -9,7 +9,7 @@ int main() {
   using namespace rtrt;
   Scene scene;
   std::vector<Ray> rays;
-  // Reverse spatial order so leaf offsets cannot substitute for triangle IDs.
+  // Reverse spatial order to exercise in-place partitioning.
   for (int i = 9; i >= 0; --i) {
     const float x = 3.f * i;
     const int first = scene.vertices.size();
@@ -47,8 +47,11 @@ int main() {
     auto hits =
         bvh::traverse::Traverse<config>(rays, scene, tree, queue, scheduler);
     for (int i = 0; i < 10; ++i)
-      if (hits[i].tri_idx != i || hits[i].distance != 1)
+      if (hits[i].tri_idx < 0 || scene.indices.at(hits[i].tri_idx).x() != 3 * i
+          || hits[i].distance != 1)
         throw std::runtime_error("Wrong paged hit");
-    if (hits.back().distance != -1) throw std::runtime_error("Expected miss");
+    if (hits.back().distance != std::numeric_limits<float>::infinity()
+        || hits.back().tri_idx != -1)
+      throw std::runtime_error("Expected miss");
   }
 }

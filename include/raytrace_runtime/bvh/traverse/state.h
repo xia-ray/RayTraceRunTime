@@ -39,7 +39,7 @@ class State {
     auto hits = intersections_.get_host_access(sycl::write_only);
     for (size_t i = 0; i < rays.size(); ++i) {
       candidates[i] = { static_cast<RayIdx>(i), bvh.RootIdx() };
-      hits[i] = { -1, sycl::float3(0), -1, sycl::float3(0) };
+      hits[i] = RayIntersection{};
     }
   }
 };

@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
       size_t hit_count = 0;
       for (size_t i = 0; i < rays.size(); ++i) {
         unsigned char rgb[3] = { 24, 28, 36 };
-        if (hits[i].distance >= 0.0f) {
+        if (std::isfinite(hits[i].distance)) {
           ++hit_count;
           // Display geometric normals as RGB; materials and textures are
           // ignored.

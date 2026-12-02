@@ -2,7 +2,7 @@
 
 #include <cmath>
 #include <deque>
-#include <numeric>
+#include <span>
 #include <stdexcept>
 
 #include "construction/aabb.h"
@@ -18,7 +18,7 @@ template <SomePool Pool>
 class BVH {
  public:
   template <SomePartitionAlg PartitionAlg>
-  BVH(const Scene& scene,
+  BVH(Scene& scene,
       PartitionAlg&& algorithm,
       Pool pool,
       ConstructOrder order = ConstructOrder::DFSForward) :
@@ -33,13 +33,10 @@ class BVH {
       for (int i = 0; i < 3; ++i)
         if (tri[i] < 0 || static_cast<size_t>(tri[i]) >= scene.vertices.size())
           throw std::invalid_argument("Invalid triangle index");
-    triangle_ids_.resize(scene.indices.size());
-    std::iota(triangle_ids_.begin(), triangle_ids_.end(), 0);
-    if (triangle_ids_.empty()) return;
+    if (scene.indices.empty()) return;
     switch (order) {
       case ConstructOrder::DFSBackward: {
-        Node root = DFSBackwardConstruct(0,
-                                         scene.indices.size(),
+        Node root = DFSBackwardConstruct(scene.indices,
                                          AABB::FromVertices(scene.vertices),
                                          scene,
                                          algorithm);
@@ -50,8 +47,7 @@ class BVH {
       case ConstructOrder::DFSForward: {
         root_ = pool_.AllocNode(-1);
         DFSForwardConstruct(root_,
-                            0,
-                            scene.indices.size(),
+                            scene.indices,
                             AABB::FromVertices(scene.vertices),
                             scene,
                             algorithm);
@@ -68,10 +64,6 @@ class BVH {
   std::span<const Node> NodeRange(NodeIdx node_st, NodeIdx node_ed) const {
     return pool_.Range(node_st, node_ed);
   }
-  // Leaf triangle ranges index this permutation of the input triangles.
-  std::span<const int32_t> TriangleIds() const {
-    return triangle_ids_;
-  }
   std::int32_t NodeCnt() const {
     return pool_.NodeCnt();
   }
@@ -86,59 +78,53 @@ class BVH {
 
  private:
   Pool pool_;
-  std::vector<int32_t> triangle_ids_;
   NodeIdx root_ = -1;
   std::int32_t max_depth_ = -1;
 
   template <SomePartitionAlg PartitionAlg>
-  Partition Split(int32_t st,
-                  int32_t ed,
+  Partition Split(std::span<sycl::int3> triangles,
                   const Scene& scene,
                   PartitionAlg& algorithm) {
-    auto split = algorithm(st, ed, scene, std::span<int32_t>(triangle_ids_));
-    if (split.mid_idx <= st || split.mid_idx >= ed)
+    auto split = algorithm(scene.vertices, triangles);
+    if (split.mid_idx <= 0
+        || static_cast<size_t>(split.mid_idx) >= triangles.size())
       throw std::invalid_argument("Partition must produce two nonempty ranges");
     return split;
   }
 
   template <SomePartitionAlg PartitionAlg>
-  Node DFSBackwardConstruct(std::int32_t tri_st,
-                            std::int32_t tri_ed,
+  Node DFSBackwardConstruct(std::span<sycl::int3> triangles,
                             AABB aabb,
                             const Scene& scene,
                             PartitionAlg& algorithm,
                             std::int32_t depth = 1) {
-    assert(0 <= tri_st && tri_st < tri_ed
-           && static_cast<size_t>(tri_ed) <= scene.indices.size()
-           && "Invalide triangle range.");
     assert(depth > 0);
 
     max_depth_ = std::max(max_depth_, depth);
 
-    const std::int32_t tri_cnt = tri_ed - tri_st;
+    const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
     if (tri_cnt < 3) { // leaf
       return Node{
         .lb = aabb.lb,
-        .tri_st = tri_st,
+        .tri_st = static_cast<int32_t>(triangles.data() - scene.indices.data()),
         .ub = aabb.ub,
         .tri_cnt = tri_cnt,
       };
     }
 
-    Partition partition = Split(tri_st, tri_ed, scene, algorithm);
+    Partition partition = Split(triangles, scene, algorithm);
     const NodeIdx child_st = pool_.AllocChildren(-1);
-    pool_[child_st] = DFSBackwardConstruct(tri_st,
-                                           partition.mid_idx,
+    pool_[child_st] = DFSBackwardConstruct(triangles.first(partition.mid_idx),
                                            partition.l_aabb,
                                            scene,
                                            algorithm,
                                            depth + 1);
-    pool_[child_st + 1] = DFSBackwardConstruct(partition.mid_idx,
-                                               tri_ed,
-                                               partition.r_aabb,
-                                               scene,
-                                               algorithm,
-                                               depth + 1);
+    pool_[child_st + 1] =
+        DFSBackwardConstruct(triangles.subspan(partition.mid_idx),
+                             partition.r_aabb,
+                             scene,
+                             algorithm,
+                             depth + 1);
     return Node{
       .lb = aabb.lb,
       .child_st = child_st,
@@ -149,24 +135,20 @@ class BVH {
 
   template <SomePartitionAlg PartitionAlg>
   void DFSForwardConstruct(NodeIdx storage,
-                           std::int32_t tri_st,
-                           std::int32_t tri_ed,
+                           std::span<sycl::int3> triangles,
                            AABB aabb,
                            const Scene& scene,
                            PartitionAlg& algorithm,
                            std::int32_t depth = 1) {
-    assert(0 <= tri_st && tri_st < tri_ed
-           && static_cast<size_t>(tri_ed) <= scene.indices.size()
-           && "Invalide triangle range.");
     assert(depth > 0);
 
     max_depth_ = std::max(max_depth_, depth);
 
-    const std::int32_t tri_cnt = tri_ed - tri_st;
+    const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
     if (tri_cnt < 3) { // leaf
       pool_[storage] = Node{
         .lb = aabb.lb,
-        .tri_st = tri_st,
+        .tri_st = static_cast<int32_t>(triangles.data() - scene.indices.data()),
         .ub = aabb.ub,
         .tri_cnt = tri_cnt,
       };
@@ -180,17 +162,15 @@ class BVH {
       .ub = aabb.ub,
       .tri_cnt = -1,
     };
-    Partition partition = Split(tri_st, tri_ed, scene, algorithm);
+    Partition partition = Split(triangles, scene, algorithm);
     DFSForwardConstruct(child_st,
-                        tri_st,
-                        partition.mid_idx,
+                        triangles.first(partition.mid_idx),
                         partition.l_aabb,
                         scene,
                         algorithm,
                         depth + 1);
     DFSForwardConstruct(child_st + 1,
-                        partition.mid_idx,
-                        tri_ed,
+                        triangles.subspan(partition.mid_idx),
                         partition.r_aabb,
                         scene,
                         algorithm,
@@ -198,9 +178,9 @@ class BVH {
   }
 
   template <SomePartitionAlg PartitionAlg>
-  void BFSConstruct(const Scene& scene, PartitionAlg& algorithm) {
+  void BFSConstruct(Scene& scene, PartitionAlg& algorithm) {
     struct QueueEle {
-      std::int32_t tri_st, tri_ed;
+      std::span<sycl::int3> triangles;
       AABB aabb;
       NodeIdx storage;
       std::int32_t depth;
@@ -208,21 +188,21 @@ class BVH {
     std::deque<QueueEle> queue;
     root_ = pool_.AllocNode(-1);
     queue.push_back(QueueEle{
-        .tri_st = 0,
-        .tri_ed = static_cast<int32_t>(scene.indices.size()),
+        .triangles = scene.indices,
         .aabb = AABB::FromVertices(scene.vertices),
         .storage = root_,
         .depth = 1,
     });
     while (!queue.empty()) {
-      auto [tri_st, tri_ed, aabb, storage, depth] = queue.front();
+      auto [triangles, aabb, storage, depth] = queue.front();
       queue.pop_front();
       max_depth_ = std::max(max_depth_, depth);
-      const std::int32_t tri_cnt = tri_ed - tri_st;
+      const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
       if (tri_cnt < 3) { // leaf
         pool_[storage] = Node{
           .lb = aabb.lb,
-          .tri_st = tri_st,
+          .tri_st =
+              static_cast<int32_t>(triangles.data() - scene.indices.data()),
           .ub = aabb.ub,
           .tri_cnt = tri_cnt,
         };
@@ -235,11 +215,12 @@ class BVH {
         .ub = aabb.ub,
         .tri_cnt = -1,
       };
-      Partition partition = Split(tri_st, tri_ed, scene, algorithm);
-      queue.push_back(
-          { tri_st, partition.mid_idx, partition.l_aabb, child_st, depth + 1 });
-      queue.push_back({ partition.mid_idx,
-                        tri_ed,
+      Partition partition = Split(triangles, scene, algorithm);
+      queue.push_back({ triangles.first(partition.mid_idx),
+                        partition.l_aabb,
+                        child_st,
+                        depth + 1 });
+      queue.push_back({ triangles.subspan(partition.mid_idx),
                         partition.r_aabb,
                         child_st + 1,
                         depth + 1 });

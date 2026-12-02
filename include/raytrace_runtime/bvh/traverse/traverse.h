@@ -29,21 +29,22 @@ inline bool ValidRay(const Ray& ray) {
   return nonzero;
 }
 
-// Nearest forward ray parameter, or -1 on a miss. Zero direction components
-// require an explicit slab check to avoid 0 * infinity on slab boundaries.
+// Nearest forward ray parameter, or infinity on a miss. Zero direction
+// components require an explicit slab check to avoid 0 * infinity on slab
+// boundaries.
 inline float RayAABBIntersect(const Ray& ray, const AABB& box) {
   float near_t = 0, far_t = std::numeric_limits<float>::infinity();
   for (int axis = 0; axis < 3; ++axis) {
     if (ray.direction[axis] == 0) {
       if (ray.position[axis] < box.lb[axis]
           || ray.position[axis] > box.ub[axis])
-        return -1;
+        return std::numeric_limits<float>::infinity();
     } else {
       const float a = (box.lb[axis] - ray.position[axis]) / ray.direction[axis];
       const float b = (box.ub[axis] - ray.position[axis]) / ray.direction[axis];
       near_t = sycl::fmax(near_t, sycl::fmin(a, b));
       far_t = sycl::fmin(far_t, sycl::fmax(a, b));
-      if (near_t > far_t) return -1;
+      if (near_t > far_t) return std::numeric_limits<float>::infinity();
     }
   }
   return near_t;
@@ -69,9 +70,8 @@ inline void IntersectTriangle(const Ray& ray,
   if (!(v >= 0 && u + v <= 1)) return;
   const float distance = sycl::dot(e2, q) / determinant;
   if (!(distance >= 0) || !sycl::isfinite(distance)) return;
-  if (hit.distance >= 0
-      && (distance > hit.distance
-          || (distance == hit.distance && triangle >= hit.tri_idx)))
+  if (distance > hit.distance
+      || (distance == hit.distance && triangle >= hit.tri_idx))
     return;
   const auto normal = sycl::cross(e1, e2);
   const float scale =
@@ -91,17 +91,13 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                                       MemScheduler&& mem_scheduler) {
   if (rays.empty()) return {};
   if (rays.size() > INT32_MAX) throw std::length_error("Too many rays");
-  if (bvh.NodeCnt() == 0)
-    return std::vector<RayIntersection>(
-        rays.size(), { -1, sycl::float3(0), -1, sycl::float3(0) });
-  const auto page_capacity = kConfig.PageCapacity(bvh.NodeCnt());
+  if (bvh.NodeCnt() == 0) return std::vector<RayIntersection>(rays.size());
+  const auto page_capacity = PageCapacity(kConfig, bvh.NodeCnt());
   State state{ rays, bvh };
   Page page{ page_capacity, queue };
   sycl::buffer<sycl::float3> vertices(scene.vertices.begin(),
                                       scene.vertices.end());
   sycl::buffer<sycl::int3> indices(scene.indices.begin(), scene.indices.end());
-  auto ids = bvh.TriangleIds();
-  sycl::buffer<int32_t> triangle_ids(ids.begin(), ids.end());
   const size_t depth = bvh.MaxDepth();
   while (state.candidates_.size()) {
     const auto selected = mem_scheduler.SelectNextPage(state);
@@ -126,7 +122,6 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                                   sycl::read_only };
           sycl::accessor vert{ vertices, handle, sycl::read_only };
           sycl::accessor idx{ indices, handle, sycl::read_only };
-          sycl::accessor order{ triangle_ids, handle, sycl::read_only };
           sycl::accessor stacks{ new_cands, handle, sycl::read_write };
           sycl::accessor counts{ new_counts, handle, sycl::write_only };
           sycl::accessor hits{ new_hits, handle, sycl::write_only };
@@ -143,12 +138,10 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
               --size;
               const Node node = nodes[id - first];
               const float dist = RayAABBIntersect(ray, { node.lb, node.ub });
-              if (dist < 0 || (hit.distance >= 0 && dist > hit.distance))
-                continue;
+              if (!sycl::isfinite(dist) || dist > hit.distance) continue;
               if (node.tri_cnt > 0) {
                 for (int32_t i = 0; i < node.tri_cnt; ++i)
-                  IntersectTriangle(
-                      ray, order[node.tri_st + i], vert, idx, hit);
+                  IntersectTriangle(ray, node.tri_st + i, vert, idx, hit);
               } else {
                 stack[size++] = node.child_st + 1;
                 stack[size++] = node.child_st;
@@ -173,10 +166,8 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
         runnable |= first <= candidate.node_idx && candidate.node_idx < end;
         auto& best = closest[candidate.ray_idx];
         const auto hit = hits[i];
-        if (hit.distance >= 0
-            && (best.distance < 0 || hit.distance < best.distance
-                || (hit.distance == best.distance
-                    && hit.tri_idx < best.tri_idx)))
+        if (hit.distance < best.distance
+            || (hit.distance == best.distance && hit.tri_idx < best.tri_idx))
           best = hit;
         // An off-page input already appears in its output stack.
         for (size_t j = counts[i]; j > 0; --j)

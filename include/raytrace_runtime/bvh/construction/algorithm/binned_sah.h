@@ -10,26 +10,22 @@
 namespace rtrt::bvh {
 
 template <std::int32_t kBinCnt>
-Partition BinnedSAH(std::int32_t tri_st,
-                    std::int32_t tri_ed,
-                    const Scene& scene,
-                    std::span<int32_t> ids) {
+Partition BinnedSAH(std::span<const sycl::float3> vertices,
+                    std::span<sycl::int3> triangles) {
   static_assert(kBinCnt >= 2);
-  auto bounds = [&](int32_t id) {
-    const auto corners = scene.indices[id];
-    const std::array points{ scene.vertices[corners[0]],
-                             scene.vertices[corners[1]],
-                             scene.vertices[corners[2]] };
+  auto bounds = [&](sycl::int3 corners) {
+    const std::array points{ vertices[corners[0]],
+                             vertices[corners[1]],
+                             vertices[corners[2]] };
     return AABB::FromVertices(points);
   };
   auto extend = [](AABB& a, const AABB& b) {
     a.lb = sycl::fmin(a.lb, b.lb);
     a.ub = sycl::fmax(a.ub, b.ub);
   };
-  auto range = ids.subspan(tri_st, tri_ed - tri_st);
   AABB centers;
-  for (auto id : range) {
-    auto box = bounds(id);
+  for (auto corners : triangles) {
+    auto box = bounds(corners);
     auto center = box.lb * .5f + box.ub * .5f;
     extend(centers, { center, center });
   }
@@ -47,8 +43,8 @@ Partition BinnedSAH(std::int32_t tri_st,
     if (centers.ub[axis] <= centers.lb[axis]) continue;
     std::array<AABB, kBinCnt> boxes;
     std::array<int, kBinCnt> counts{};
-    for (auto id : range) {
-      auto box = bounds(id);
+    for (auto corners : triangles) {
+      auto box = bounds(corners);
       auto b = bin(box, axis);
       ++counts[b];
       extend(boxes[b], box);
@@ -61,9 +57,9 @@ Partition BinnedSAH(std::int32_t tri_st,
         extend(b < split ? left : right, boxes[b]);
         if (b < split) nleft += counts[b];
       }
-      if (!nleft || nleft == range.size()) continue;
+      if (!nleft || nleft == triangles.size()) continue;
       float cost = nleft * AABB::SurfaceArea(left)
-                 + (range.size() - nleft) * AABB::SurfaceArea(right);
+                 + (triangles.size() - nleft) * AABB::SurfaceArea(right);
       if (cost < best) {
         best = cost;
         best_axis = axis;
@@ -71,14 +67,15 @@ Partition BinnedSAH(std::int32_t tri_st,
       }
     }
   }
-  auto mid = range.begin() + range.size() / 2;
+  auto mid = triangles.begin() + triangles.size() / 2;
   if (best_axis >= 0)
-    mid = std::partition(range.begin(), range.end(), [&](int32_t id) {
-      return bin(bounds(id), best_axis) < best_bin;
-    });
+    mid = std::partition(
+        triangles.begin(), triangles.end(), [&](sycl::int3 corners) {
+          return bin(bounds(corners), best_axis) < best_bin;
+        });
   Partition result{};
-  result.mid_idx = tri_st + static_cast<int32_t>(mid - range.begin());
-  for (auto it = range.begin(); it != range.end(); ++it)
+  result.mid_idx = static_cast<int32_t>(mid - triangles.begin());
+  for (auto it = triangles.begin(); it != triangles.end(); ++it)
     extend(it < mid ? result.l_aabb : result.r_aabb, bounds(*it));
   return result;
 }

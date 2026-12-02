@@ -10,11 +10,9 @@ namespace rtrt::bvh {
 
 template <typename T>
 concept SomePartitionAlg = requires(T algoritm,
-                                    std::int32_t tri_st,
-                                    std::int32_t tri_ed,
-                                    const Scene& scene,
-                                    std::span<int32_t> ids) {
-  { algoritm(tri_st, tri_ed, scene, ids) } -> std::same_as<Partition>;
+                                    std::span<const sycl::float3> vertices,
+                                    std::span<sycl::int3> triangles) {
+  { algoritm(vertices, triangles) } -> std::same_as<Partition>;
 };
 
 } // namespace rtrt::bvh
