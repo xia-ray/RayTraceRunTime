@@ -1,0 +1,3 @@
+[submodule "doc/TypstTemplate"]
+	path = doc/TypstTemplate
+	url = https://github.com/xia-ray/TypstTemplate.git
