@@ -20,10 +20,13 @@ target_link_libraries(raytrace_runtime INTERFACE IntelSYCL::SYCL_CXX)
 # experiment cases
 add_executable(simple src/case/synthetic/simple.cpp)
 target_link_libraries(simple PRIVATE raytrace_runtime fastgltf::fastgltf)
+add_executable(packing src/case/synthetic/packing.cpp)
+target_link_libraries(packing PRIVATE raytrace_runtime fastgltf::fastgltf)
 # fastgltf's accessor helpers instantiate half-float conversions. On Windows,
 # IntelLLVM needs compiler-rt for those conversions even for float32 assets.
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     target_link_options(simple PRIVATE --rtlib=compiler-rt)
+    target_link_options(packing PRIVATE --rtlib=compiler-rt)
 endif()
 
 # tests

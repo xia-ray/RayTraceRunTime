@@ -1,13 +1,12 @@
 #pragma once
 
 #include <cmath>
-#include <deque>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include "construction/aabb.h"
 #include "construction/algorithm/some_alg.h"
-#include "construction/order.h"
 #include "construction/partition.h"
 #include "pool/some_pool.h"
 #include "raytrace_runtime/scene.h"
@@ -20,18 +19,36 @@ class BVH {
  public:
   template <SomePartitionAlg PartitionAlg,
             trace::SomeLogger Logger = trace::NullLogger>
-  BVH(Scene& scene,
-      PartitionAlg&& algorithm,
-      Pool pool,
-      ConstructOrder order = ConstructOrder::DFSForward,
-      Logger&& logger = {}) :
-      pool_(std::move(pool)) {
+  BVH(Scene& scene, PartitionAlg&& algorithm, Pool pool, Logger&& logger = {}) :
+      packed_(Build(scene, algorithm, pool, logger)) {
+  }
+
+  std::span<const Node> NodeRange(NodeIdx node_st, NodeIdx node_ed) const {
+    return packed_.Range(node_st, node_ed);
+  }
+  std::int32_t NodeCnt() const {
+    return packed_.NodeCnt();
+  }
+
+  NodeIdx RootIdx() const {
+    return packed_.RootIdx();
+  }
+
+  std::int32_t MaxDepth() const {
+    return max_depth_;
+  }
+
+ private:
+  std::int32_t max_depth_ = -1;
+  typename Pool::PackedPool packed_;
+
+  template <SomePartitionAlg PartitionAlg, trace::SomeLogger Logger>
+  typename Pool::PackedPool Build(Scene& scene,
+                                  PartitionAlg& algorithm,
+                                  Pool& pool,
+                                  Logger& logger) {
     trace::Procedure procedure{ "bvh.build", logger };
-    procedure.Log("triangles={} order={}",
-                  scene.indices.size(),
-                  order == ConstructOrder::DFSForward  ? "DFSForward" :
-                  order == ConstructOrder::DFSBackward ? "DFSBackward" :
-                                                         "BFS");
+    procedure.Log("triangles={}", scene.indices.size());
     {
       auto validation = procedure.Step("validate");
       if (scene.indices.size() > INT32_MAX / 2)
@@ -46,57 +63,24 @@ class BVH {
               || static_cast<size_t>(tri[i]) >= scene.vertices.size())
             throw std::invalid_argument("Invalid triangle index");
     }
-    if (scene.indices.empty()) return;
-    {
+    if (!scene.indices.empty()) {
       auto construction = procedure.Step("construct");
-      switch (order) {
-        case ConstructOrder::DFSBackward: {
-          Node root = DFSBackwardConstruct(scene.indices,
-                                           AABB::FromVertices(scene.vertices),
-                                           scene,
-                                           algorithm);
-          root_ = pool_.AllocNode(-1);
-          pool_[root_] = root;
-          break;
-        }
-        case ConstructOrder::DFSForward: {
-          root_ = pool_.AllocNode(-1);
-          DFSForwardConstruct(root_,
-                              scene.indices,
-                              AABB::FromVertices(scene.vertices),
-                              scene,
-                              algorithm);
-          break;
-        }
-        case ConstructOrder::BFS: {
-          BFSConstruct(scene, algorithm);
-          break;
-        }
-      }
+      const NodeIdx root = pool.AllocNode(-1);
+      DFSForwardConstruct(pool,
+                          root,
+                          scene.indices,
+                          AABB::FromVertices(scene.vertices),
+                          scene,
+                          algorithm);
+      assert(max_depth_ > 0);
     }
-    assert(max_depth_ > 0);
-    procedure.Log("nodes={} max_depth={}", NodeCnt(), max_depth_);
+    auto packed = [&] {
+      auto packing = procedure.Step("pack");
+      return std::move(pool).Pack();
+    }();
+    procedure.Log("nodes={} max_depth={}", packed.NodeCnt(), max_depth_);
+    return packed;
   }
-
-  std::span<const Node> NodeRange(NodeIdx node_st, NodeIdx node_ed) const {
-    return pool_.Range(node_st, node_ed);
-  }
-  std::int32_t NodeCnt() const {
-    return pool_.NodeCnt();
-  }
-
-  NodeIdx RootIdx() const {
-    return root_;
-  }
-
-  std::int32_t MaxDepth() const {
-    return max_depth_;
-  }
-
- private:
-  Pool pool_;
-  NodeIdx root_ = -1;
-  std::int32_t max_depth_ = -1;
 
   template <SomePartitionAlg PartitionAlg>
   Partition Split(std::span<sycl::int3> triangles,
@@ -110,48 +94,8 @@ class BVH {
   }
 
   template <SomePartitionAlg PartitionAlg>
-  Node DFSBackwardConstruct(std::span<sycl::int3> triangles,
-                            AABB aabb,
-                            const Scene& scene,
-                            PartitionAlg& algorithm,
-                            std::int32_t depth = 1) {
-    assert(depth > 0);
-
-    max_depth_ = std::max(max_depth_, depth);
-
-    const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
-    if (tri_cnt < 3) { // leaf
-      return Node{
-        .lb = aabb.lb,
-        .tri_st = static_cast<int32_t>(triangles.data() - scene.indices.data()),
-        .ub = aabb.ub,
-        .tri_cnt = tri_cnt,
-      };
-    }
-
-    Partition partition = Split(triangles, scene, algorithm);
-    const NodeIdx child_st = pool_.AllocChildren(-1);
-    pool_[child_st] = DFSBackwardConstruct(triangles.first(partition.mid_idx),
-                                           partition.l_aabb,
-                                           scene,
-                                           algorithm,
-                                           depth + 1);
-    pool_[child_st + 1] =
-        DFSBackwardConstruct(triangles.subspan(partition.mid_idx),
-                             partition.r_aabb,
-                             scene,
-                             algorithm,
-                             depth + 1);
-    return Node{
-      .lb = aabb.lb,
-      .child_st = child_st,
-      .ub = aabb.ub,
-      .tri_cnt = -1,
-    };
-  }
-
-  template <SomePartitionAlg PartitionAlg>
-  void DFSForwardConstruct(NodeIdx storage,
+  void DFSForwardConstruct(Pool& pool,
+                           NodeIdx storage,
                            std::span<sycl::int3> triangles,
                            AABB aabb,
                            const Scene& scene,
@@ -163,7 +107,7 @@ class BVH {
 
     const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
     if (tri_cnt < 3) { // leaf
-      pool_[storage] = Node{
+      pool[storage] = Node{
         .lb = aabb.lb,
         .tri_st = static_cast<int32_t>(triangles.data() - scene.indices.data()),
         .ub = aabb.ub,
@@ -172,76 +116,28 @@ class BVH {
       return;
     }
 
-    const NodeIdx child_st = pool_.AllocChildren(storage);
-    pool_[storage] = Node{
+    const NodeIdx child_st = pool.AllocChildren(storage);
+    pool[storage] = Node{
       .lb = aabb.lb,
       .child_st = child_st,
       .ub = aabb.ub,
       .tri_cnt = -1,
     };
     Partition partition = Split(triangles, scene, algorithm);
-    DFSForwardConstruct(child_st,
+    DFSForwardConstruct(pool,
+                        child_st,
                         triangles.first(partition.mid_idx),
                         partition.l_aabb,
                         scene,
                         algorithm,
                         depth + 1);
-    DFSForwardConstruct(child_st + 1,
+    DFSForwardConstruct(pool,
+                        child_st + 1,
                         triangles.subspan(partition.mid_idx),
                         partition.r_aabb,
                         scene,
                         algorithm,
                         depth + 1);
-  }
-
-  template <SomePartitionAlg PartitionAlg>
-  void BFSConstruct(Scene& scene, PartitionAlg& algorithm) {
-    struct QueueEle {
-      std::span<sycl::int3> triangles;
-      AABB aabb;
-      NodeIdx storage;
-      std::int32_t depth;
-    };
-    std::deque<QueueEle> queue;
-    root_ = pool_.AllocNode(-1);
-    queue.push_back(QueueEle{
-        .triangles = scene.indices,
-        .aabb = AABB::FromVertices(scene.vertices),
-        .storage = root_,
-        .depth = 1,
-    });
-    while (!queue.empty()) {
-      auto [triangles, aabb, storage, depth] = queue.front();
-      queue.pop_front();
-      max_depth_ = std::max(max_depth_, depth);
-      const std::int32_t tri_cnt = static_cast<int32_t>(triangles.size());
-      if (tri_cnt < 3) { // leaf
-        pool_[storage] = Node{
-          .lb = aabb.lb,
-          .tri_st =
-              static_cast<int32_t>(triangles.data() - scene.indices.data()),
-          .ub = aabb.ub,
-          .tri_cnt = tri_cnt,
-        };
-        continue;
-      }
-      const NodeIdx child_st = pool_.AllocChildren(storage);
-      pool_[storage] = Node{
-        .lb = aabb.lb,
-        .child_st = child_st,
-        .ub = aabb.ub,
-        .tri_cnt = -1,
-      };
-      Partition partition = Split(triangles, scene, algorithm);
-      queue.push_back({ triangles.first(partition.mid_idx),
-                        partition.l_aabb,
-                        child_st,
-                        depth + 1 });
-      queue.push_back({ triangles.subspan(partition.mid_idx),
-                        partition.r_aabb,
-                        child_st + 1,
-                        depth + 1 });
-    }
   }
 };
 

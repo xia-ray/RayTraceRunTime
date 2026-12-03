@@ -1,25 +1,27 @@
 #pragma once
 
+#include <cassert>
 #include <memory>
 #include <vector>
 
-#include <sycl/buffer.hpp>
-#include <sycl/sycl.hpp>
-
+#include "continuous_packed.h"
+#include "raytrace_runtime/bvh/node.h"
 #include "some_pool.h"
-#include <raytrace_runtime/bvh/node.h>
 
 namespace rtrt::bvh {
 
 template <typename HostAlloc = std::allocator<Node>>
 class LinearPool {
  public:
+  using PackedPool = ContinuousPackedPool<HostAlloc>;
+
   LinearPool(HostAlloc host_alloc = {}) : nodes_(host_alloc) {
   }
 
   NodeIdx AllocNode(NodeIdx parent) {
     NodeIdx node_idx = nodes_.size();
     nodes_.resize(nodes_.size() + 1);
+    if (parent == -1) root_ = node_idx;
     return node_idx;
   }
 
@@ -29,22 +31,23 @@ class LinearPool {
     return child_st;
   }
 
-  std::int32_t NodeCnt() const {
-    return nodes_.size();
-  }
   Node& operator[](NodeIdx node_idx) {
     return nodes_[node_idx];
   }
 
-  std::span<const Node> Range(NodeIdx st, NodeIdx ed) const {
-    assert(0 <= st && st <= ed && static_cast<size_t>(ed) <= nodes_.size()
-           && "Invalid node range.");
-    return std::span<const Node>{ nodes_.data() + st,
-                                  static_cast<size_t>(ed - st) };
+  PackedPool Pack() const& {
+    return PackedPool{
+      std::vector<Node, HostAlloc>(nodes_, nodes_.get_allocator()), root_
+    };
+  }
+
+  PackedPool Pack() && {
+    return PackedPool{ std::move(nodes_), root_ };
   }
 
  private:
-  std::vector<Node, HostAlloc> nodes_; // paged nodes
+  std::vector<Node, HostAlloc> nodes_;
+  NodeIdx root_ = -1;
 };
 
 static_assert(SomePool<LinearPool<>>);

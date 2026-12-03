@@ -98,20 +98,13 @@ struct Node {
 };
 ```
 
-The same tree can be laid out in depth first or breadth first order. With the
-current append-only pool, depth first construction tends to place nodes from
-the same subtree near each other. `DFSForward` puts the root first;
-`DFSBackward` puts it last, so the first pass starts on a different part of
-the layout. Breadth first construction groups nodes from the same level,
-which can help rays share upper-level work but can split a path down the
-tree across more pages. All layouts use the same depth first tracing kernel,
-so the useful notion of locality is how much of each ray's path can be
-traced before another page is needed.
+Construction always uses forward depth-first order. It allocates the root
+first, then reserves each pair of child slots before recursing. With the
+linear pool this tends to place nodes from the same subtree near each other.
+Other layouts can be produced during packing without changing construction.
 
-The pseudocode below omits bounds and depth bookkeeping. Each job represents
-a contiguous triangle range; `split` partitions it in place.
-
-*DFSForward* writes into a slot that has already been allocated.
+The pseudocode omits bounds and depth bookkeeping. Each job represents a
+contiguous triangle range; `split` partitions it in place.
 
 ```
 root = allocate_node()
@@ -128,43 +121,20 @@ fill(slot, job):
     fill(right, b)
 ```
 
-*DFSBackward* returns a node value. It still reserves sibling slots together
-before recursing; only the root slot is allocated after construction.
-
-```
-value = build(scene)
-root = allocate_node()
-nodes[root] = value
-
-build(job):
-    if size(job) <= 2:
-        return leaf(job)
-    a, b = split(job)
-    left, right = allocate_children(parent=unknown)
-    nodes[left] = build(a)
-    nodes[right] = build(b)
-    return branch(job, left)
-```
-
-*BFS* replaces recursive calls with a first-in, first-out queue. Each queued
-job records its already allocated slot.
-
-```
-root = allocate_node()
-queue.push((root, scene))
-while queue is not empty:
-    slot, job = queue.pop_front()
-    if size(job) <= 2:
-        nodes[slot] = leaf(job)
-        continue
-    left, right = allocate_children(parent=slot)
-    nodes[slot] = branch(job, left)
-    a, b = split(job)
-    queue.push((left, a))
-    queue.push((right, b))
-```
-
 === Host layout and paging
+
+After construction, the pool packs its mutable build storage into the
+read-only representation used by traversal. This gives a layout policy a
+chance to reorder the completed tree. If it renumbers nodes, it must remap
+the child indices, keep sibling pairs consecutive, and report the new root
+index. The linear pool passes its array through in allocation order.
+
+`DFSPool` and `BFSPool` record parent indices during construction and use
+them to reconnect child pairs during packing. Both place the root first
+and move sibling pairs as a unit. DFS packs descendants on the left before
+descendants on the right; BFS packs one level at a time. The parent indices
+are only needed on the host during packing. Both layouts use the same
+`ContinuousPackedPool` format for traversal.
 
 The runtime copies one full page at a time into a reusable device allocation.
 The budget applies only to resident BVH nodes; geometry, rays, hits, and
@@ -222,8 +192,8 @@ loop keeps a single pool and ends when no candidates remain.
 
 === Evaluating the design
 
-The example provides a repeatable camera workload and uses `DFSForward`,
-the linear node pool, and the greedy scheduler. Hierarchical trace scopes
+The example provides a repeatable camera workload and uses the linear node
+pool and the greedy scheduler. Hierarchical trace scopes
 separate construction, page selection, copying, device traversal, and CPU
 compaction so a layout or scheduler comparison can show where time changed.
 

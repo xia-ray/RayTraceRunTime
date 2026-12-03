@@ -17,8 +17,7 @@
 #include "../camera.h"
 #include "../load_gltf.h"
 #include <raytrace_runtime/bvh/construction/algorithm/binned_sah.h>
-#include <raytrace_runtime/bvh/construction/order.h>
-#include <raytrace_runtime/bvh/pool/linear.h>
+#include <raytrace_runtime/bvh/pool/tree.h>
 #include <raytrace_runtime/bvh/traverse/mem_scheduler/greedy.h>
 #include <raytrace_runtime/bvh/traverse/traverse.h>
 #include <raytrace_runtime/trace/packet.h>
@@ -51,11 +50,7 @@ int main(int argc, char** argv) {
         scene.indices.emplace_back(geometry.indices[i],
                                    geometry.indices[i + 1],
                                    geometry.indices[i + 2]);
-      bvh::BVH tree(scene,
-                    bvh::BinnedSAH<12>,
-                    bvh::LinearPool<>{},
-                    bvh::ConstructOrder::DFSForward,
-                    logger);
+      bvh::BVH tree(scene, bvh::BinnedSAH<12>, bvh::DFSPool<>{}, logger);
       constexpr size_t width = 1024, height = 1024;
       const Camera camera = [&] {
         // Positions are in world coordinates after Sponza's glTF node scale.
