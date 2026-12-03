@@ -1,14 +1,17 @@
 // Usage: simple <scene.gltf|scene.glb> [output.ppm]
-// Renders static triangle geometry with an automatically framed camera.
+// Renders static triangle geometry, with an interior camera for Sponza.
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
-#include <vector>
 
+#include <sycl/aliases.hpp>
+
+#include "../camera.h"
 #include "../load_gltf.h"
 #include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
 #include "raytrace_runtime/bvh/pool/linear.h"
@@ -23,7 +26,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   try {
-    auto geometry = LoadScene(std::filesystem::absolute(argv[1]));
+    const auto scene_path = std::filesystem::absolute(argv[1]);
+    auto geometry = LoadScene(scene_path);
     const sycl::context context{ sycl::device{ sycl::default_selector_v } };
     {
       Scene scene;
@@ -36,39 +40,39 @@ int main(int argc, char** argv) {
                                    geometry.indices[i + 1],
                                    geometry.indices[i + 2]);
       bvh::BVH tree(scene, bvh::BinnedSAH<12>, bvh::LinearPool<>{});
-      const float infinity = std::numeric_limits<float>::infinity();
-      sycl::float3 lower(infinity), upper(-infinity);
-      for (size_t i = 0; i < geometry.vertices.size(); i += 3) {
-        const sycl::float3 p(geometry.vertices[i],
-                             geometry.vertices[i + 1],
-                             geometry.vertices[i + 2]);
-        lower = sycl::fmin(lower, p);
-        upper = sycl::fmax(upper, p);
-      }
-      const auto center = lower * 0.5f + upper * 0.5f;
-      const auto extent = upper - lower;
-      const float radius = 0.5f * sycl::length(extent);
-      if (!std::isfinite(radius) || radius <= 0.0f)
-        throw std::runtime_error(
-            "Scene bounds must have a finite, nonzero extent");
-      constexpr size_t width = 512, height = 512;
-      constexpr float tan_half_fov =
-          0.41421356f;  // 45 degree vertical field of view.
-      const float camera_distance =
-          radius * 1.1f * std::sqrt(1.0f + tan_half_fov * tan_half_fov)
-          / tan_half_fov;
-      const auto eye = center + sycl::float3(0.0f, 0.0f, camera_distance);
-      std::vector<rtrt::Ray> rays(width * height);
-      for (size_t y = 0; y < height; ++y) {
-        for (size_t x = 0; x < width; ++x) {
-          const float u = (2.0f * (x + 0.5f) / width - 1.0f) * tan_half_fov;
-          const float v = (1.0f - 2.0f * (y + 0.5f) / height) * tan_half_fov;
-          rays[y * width + x] = { eye,
-                                  sycl::normalize(sycl::float3(u, v, -1.0f)) };
+      constexpr size_t width = 1024, height = 1024;
+      const Camera camera = [&] {
+        // Positions are in world coordinates after Sponza's glTF node scale.
+        if (scene_path.stem() == "Sponza")
+          return Camera({ 9.0f, 1.55f, 0.0f }, { -8.0f, 2.5f, 0.0f }, 60.0f);
+
+        const float infinity = std::numeric_limits<float>::infinity();
+        sycl::float3 lower(infinity), upper(-infinity);
+        for (size_t i = 0; i < geometry.vertices.size(); i += 3) {
+          const sycl::float3 p(geometry.vertices[i],
+                               geometry.vertices[i + 1],
+                               geometry.vertices[i + 2]);
+          lower = sycl::fmin(lower, p);
+          upper = sycl::fmax(upper, p);
         }
-      }
+        const auto center = sycl::float3(0, 1, 0);
+        const auto extent = upper - lower;
+        const float radius = 0.5f * sycl::length(extent);
+        if (!std::isfinite(radius) || radius <= 0.0f)
+          throw std::runtime_error(
+              "Scene bounds must have a finite, nonzero extent");
+        constexpr float vertical_fov_deg = 45.0f;
+        const float tan_half_fov =
+            std::tan(vertical_fov_deg * (std::numbers::pi_v<float> / 360.0f));
+        const float camera_distance =
+            radius * 1.1f * std::sqrt(1.0f + tan_half_fov * tan_half_fov)
+            / tan_half_fov;
+        const auto eye = center + sycl::float3(0.0f, 0.0f, camera_distance);
+        return Camera(eye, center, vertical_fov_deg);
+      }();
+      const auto rays = camera.GenerateRays(width, height);
       sycl::queue queue(context, context.get_devices().front());
-      constexpr bvh::traverse::Config config{ 64 * 1024 };
+      constexpr bvh::traverse::Config config{ 1024 * 1024 };
       bvh::traverse::GreedyScheduler<config> scheduler(tree);
       auto hits =
           bvh::traverse::Traverse<config>(rays, scene, tree, queue, scheduler);
