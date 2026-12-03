@@ -1,8 +1,11 @@
-// Usage: simple <scene.gltf|scene.glb> [output.ppm]
+// Usage: simple <scene.gltf|scene.glb> [output.ppm] (trace logs on stderr)
 // Renders static triangle geometry, with an interior camera for Sponza.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -13,10 +16,12 @@
 
 #include "../camera.h"
 #include "../load_gltf.h"
-#include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
-#include "raytrace_runtime/bvh/pool/linear.h"
-#include "raytrace_runtime/bvh/traverse/mem_scheduler/greedy.h"
-#include "raytrace_runtime/bvh/traverse/traverse.h"
+#include <raytrace_runtime/bvh/construction/algorithm/binned_sah.h>
+#include <raytrace_runtime/bvh/construction/order.h>
+#include <raytrace_runtime/bvh/pool/linear.h>
+#include <raytrace_runtime/bvh/traverse/mem_scheduler/greedy.h>
+#include <raytrace_runtime/bvh/traverse/traverse.h>
+#include <raytrace_runtime/trace/packet.h>
 
 int main(int argc, char** argv) {
   using namespace rtrt;
@@ -27,6 +32,13 @@ int main(int argc, char** argv) {
   }
   try {
     const auto scene_path = std::filesystem::absolute(argv[1]);
+    const auto trace_start = std::chrono::steady_clock::now();
+    auto logger = [trace_start](trace::Packet packet) noexcept {
+      const auto elapsed = std::chrono::duration<double, std::milli>(
+          packet.timestamp - trace_start);
+      std::fprintf(
+          stderr, "%10.3f ms %s\n", elapsed.count(), packet.message.c_str());
+    };
     auto geometry = LoadScene(scene_path);
     const sycl::context context{ sycl::device{ sycl::default_selector_v } };
     {
@@ -39,7 +51,11 @@ int main(int argc, char** argv) {
         scene.indices.emplace_back(geometry.indices[i],
                                    geometry.indices[i + 1],
                                    geometry.indices[i + 2]);
-      bvh::BVH tree(scene, bvh::BinnedSAH<12>, bvh::LinearPool<>{});
+      bvh::BVH tree(scene,
+                    bvh::BinnedSAH<12>,
+                    bvh::LinearPool<>{},
+                    bvh::ConstructOrder::DFSForward,
+                    logger);
       constexpr size_t width = 1024, height = 1024;
       const Camera camera = [&] {
         // Positions are in world coordinates after Sponza's glTF node scale.
@@ -74,8 +90,13 @@ int main(int argc, char** argv) {
       sycl::queue queue(context, context.get_devices().front());
       constexpr bvh::traverse::Config config{ 1024 * 1024 };
       bvh::traverse::GreedyScheduler<config> scheduler(tree);
-      auto hits =
-          bvh::traverse::Traverse<config>(rays, scene, tree, queue, scheduler);
+
+      auto start = std::chrono::steady_clock::now();
+      auto hits = bvh::traverse::Traverse<config>(
+          rays, scene, tree, queue, scheduler, logger);
+      auto end = std::chrono::steady_clock::now();
+      std::cout << std::format("Latency: {:%S}\n", end - start);
+
       const std::filesystem::path output = argc == 3 ? argv[2] : "output.ppm";
       std::ofstream image(output, std::ios::binary);
       if (!image) throw std::runtime_error("Cannot open output image");

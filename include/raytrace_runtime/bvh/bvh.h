@@ -11,54 +11,71 @@
 #include "construction/partition.h"
 #include "pool/some_pool.h"
 #include "raytrace_runtime/scene.h"
+#include "raytrace_runtime/trace/procedure.h"
 
 namespace rtrt::bvh {
 
 template <SomePool Pool>
 class BVH {
  public:
-  template <SomePartitionAlg PartitionAlg>
+  template <SomePartitionAlg PartitionAlg,
+            trace::SomeLogger Logger = trace::NullLogger>
   BVH(Scene& scene,
       PartitionAlg&& algorithm,
       Pool pool,
-      ConstructOrder order = ConstructOrder::DFSForward) :
+      ConstructOrder order = ConstructOrder::DFSForward,
+      Logger&& logger = {}) :
       pool_(std::move(pool)) {
-    if (scene.indices.size() > INT32_MAX / 2)
-      throw std::length_error("Too many triangles");
-    for (const auto& vertex : scene.vertices)
-      for (int i = 0; i < 3; ++i)
-        if (!std::isfinite(vertex[i]))
-          throw std::invalid_argument("Nonfinite vertex");
-    for (auto tri : scene.indices)
-      for (int i = 0; i < 3; ++i)
-        if (tri[i] < 0 || static_cast<size_t>(tri[i]) >= scene.vertices.size())
-          throw std::invalid_argument("Invalid triangle index");
+    trace::Procedure procedure{ "bvh.build", logger };
+    procedure.Log("triangles={} order={}",
+                  scene.indices.size(),
+                  order == ConstructOrder::DFSForward  ? "DFSForward" :
+                  order == ConstructOrder::DFSBackward ? "DFSBackward" :
+                                                         "BFS");
+    {
+      auto validation = procedure.Step("validate");
+      if (scene.indices.size() > INT32_MAX / 2)
+        throw std::length_error("Too many triangles");
+      for (const auto& vertex : scene.vertices)
+        for (int i = 0; i < 3; ++i)
+          if (!std::isfinite(vertex[i]))
+            throw std::invalid_argument("Nonfinite vertex");
+      for (auto tri : scene.indices)
+        for (int i = 0; i < 3; ++i)
+          if (tri[i] < 0
+              || static_cast<size_t>(tri[i]) >= scene.vertices.size())
+            throw std::invalid_argument("Invalid triangle index");
+    }
     if (scene.indices.empty()) return;
-    switch (order) {
-      case ConstructOrder::DFSBackward: {
-        Node root = DFSBackwardConstruct(scene.indices,
-                                         AABB::FromVertices(scene.vertices),
-                                         scene,
-                                         algorithm);
-        root_ = pool_.AllocNode(-1);
-        pool_[root_] = root;
-        break;
-      }
-      case ConstructOrder::DFSForward: {
-        root_ = pool_.AllocNode(-1);
-        DFSForwardConstruct(root_,
-                            scene.indices,
-                            AABB::FromVertices(scene.vertices),
-                            scene,
-                            algorithm);
-        break;
-      }
-      case ConstructOrder::BFS: {
-        BFSConstruct(scene, algorithm);
-        break;
+    {
+      auto construction = procedure.Step("construct");
+      switch (order) {
+        case ConstructOrder::DFSBackward: {
+          Node root = DFSBackwardConstruct(scene.indices,
+                                           AABB::FromVertices(scene.vertices),
+                                           scene,
+                                           algorithm);
+          root_ = pool_.AllocNode(-1);
+          pool_[root_] = root;
+          break;
+        }
+        case ConstructOrder::DFSForward: {
+          root_ = pool_.AllocNode(-1);
+          DFSForwardConstruct(root_,
+                              scene.indices,
+                              AABB::FromVertices(scene.vertices),
+                              scene,
+                              algorithm);
+          break;
+        }
+        case ConstructOrder::BFS: {
+          BFSConstruct(scene, algorithm);
+          break;
+        }
       }
     }
     assert(max_depth_ > 0);
+    procedure.Log("nodes={} max_depth={}", NodeCnt(), max_depth_);
   }
 
   std::span<const Node> NodeRange(NodeIdx node_st, NodeIdx node_ed) const {

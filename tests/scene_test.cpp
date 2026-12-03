@@ -39,9 +39,9 @@ int main() {
   });
   sycl::queue queue;
   constexpr bvh::traverse::Config config{ sizeof(bvh::Node) };
-  for (auto order : { ConstructOrder::DFSForward,
-                      ConstructOrder::DFSBackward,
-                      ConstructOrder::BFS }) {
+  for (auto order : { bvh::ConstructOrder::DFSForward,
+                      bvh::ConstructOrder::DFSBackward,
+                      bvh::ConstructOrder::BFS }) {
     bvh::BVH tree(scene, bvh::BinnedSAH<8>, bvh::LinearPool<>{}, order);
     bvh::traverse::GreedyScheduler<config> scheduler(tree);
     auto hits =

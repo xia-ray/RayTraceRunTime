@@ -1,6 +1,6 @@
 #pragma once
 
-namespace rtrt {
+namespace rtrt::bvh {
 
 enum class ConstructOrder {
   DFSForward,
@@ -8,4 +8,4 @@ enum class ConstructOrder {
   BFS,
 };
 
-} // namespace rtrt
+} // namespace rtrt::bvh
