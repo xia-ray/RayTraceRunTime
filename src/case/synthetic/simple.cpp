@@ -15,10 +15,12 @@
 #include <sycl/aliases.hpp>
 
 #include "../camera.h"
-#include "../load_gltf.h"
+#include "../make_scene.h"
+#include "raytrace_runtime/bvh/traverse/compact.h"
+#include "raytrace_runtime/bvh/traverse/device/policy/fifo.h"
 #include <raytrace_runtime/bvh/construction/algorithm/binned_sah.h>
 #include <raytrace_runtime/bvh/pool/tree.h>
-#include <raytrace_runtime/bvh/traverse/mem_scheduler/greedy.h>
+#include <raytrace_runtime/bvh/traverse/scheduler/greedy.h>
 #include <raytrace_runtime/bvh/traverse/traverse.h>
 #include <raytrace_runtime/trace/packet.h>
 
@@ -41,15 +43,7 @@ int main(int argc, char** argv) {
     auto geometry = LoadScene(scene_path);
     const sycl::context context{ sycl::device{ sycl::default_selector_v } };
     {
-      Scene scene;
-      for (size_t i = 0; i < geometry.vertices.size(); i += 3)
-        scene.vertices.emplace_back(geometry.vertices[i],
-                                    geometry.vertices[i + 1],
-                                    geometry.vertices[i + 2]);
-      for (size_t i = 0; i < geometry.indices.size(); i += 3)
-        scene.indices.emplace_back(geometry.indices[i],
-                                   geometry.indices[i + 1],
-                                   geometry.indices[i + 2]);
+      auto scene = MakeScene(geometry);
       bvh::BVH tree(scene, bvh::BinnedSAH<12>, bvh::DFSPool<>{}, logger);
       constexpr size_t width = 1024, height = 1024;
       const Camera camera = [&] {
@@ -83,12 +77,16 @@ int main(int argc, char** argv) {
       }();
       const auto rays = camera.GenerateRays(width, height);
       sycl::queue queue(context, context.get_devices().front());
-      constexpr bvh::traverse::Config config{ 1024 * 1024 };
-      bvh::traverse::GreedyScheduler<config> scheduler(tree);
+      constexpr bvh::traverse::Config config{ .page_size = 1024 * 1024,
+                                              .max_page_count = 4 };
 
       auto start = std::chrono::steady_clock::now();
-      auto hits = bvh::traverse::Traverse<config>(
-          rays, scene, tree, queue, scheduler, logger);
+      auto hits =
+          bvh::traverse::Traverse<config,
+                                  bvh::traverse::Continuation::SplitStack,
+                                  bvh::traverse::device::FIFO,
+                                  bvh::traverse::GreedyScheduler>(
+              rays, scene, tree, queue, {}, logger);
       auto end = std::chrono::steady_clock::now();
       std::cout << std::format("Latency: {:%S}\n", end - start);
 

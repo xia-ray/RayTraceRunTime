@@ -16,7 +16,7 @@
 RayTraceRuntime is an experimental framework for tracing rays when the entire
 bounding volume hierarchy (BVH) may not fit within the device memory budget
 assigned to it. The host holds the complete tree. The device traces against
-one resident page at a time, then returns enough state for the host to resume
+the currently resident pages, then returns enough state for the host to resume
 unfinished work after a page swap.
 
 The design separates three decisions: the partition algorithm determines which
@@ -136,16 +136,17 @@ descendants on the right; BFS packs one level at a time. The parent indices
 are only needed on the host during packing. Both layouts use the same
 `ContinuousPackedPool` format for traversal.
 
-The runtime copies one full page at a time into a reusable device allocation.
-The budget applies only to resident BVH nodes; geometry, rays, hits, and
-scratch space are separate. Using one resident page gives an unambiguous
-bound on BVH node memory and makes transfer costs easy to observe. It also
-means a pass pays for the full copy even if rays visit only a few nodes on
-that page.
+The runtime configures a page size in bytes and a maximum number of resident
+pages. A limit of `-1` allows all pages to be resident. It copies full pages
+into reusable device slots, retaining pages that
+the next schedule still needs. These settings bound resident BVH node memory;
+geometry, rays, hits, and scratch space are separate. A page loaded for the
+first time during a pass still incurs a full copy even if only a few nodes
+are visited.
 
 *The paging contract is subject to change.* Pages currently correspond to
 contiguous ranges of host node indices, with a uniform capacity derived from
-the memory budget and a potentially shorter final page. The pool can
+the configured page size and a potentially shorter final page. The pool can
 influence membership through node placement, but it does not define page
 boundaries. This makes a page cheap to identify and copy. Pool-defined pages
 or pages that gather noncontiguous nodes are possible directions; either
@@ -154,41 +155,40 @@ mapping from node to page.
 
 == Traverse
 
-A candidate is a ray paired with a node where traversal can begin or resume.
-The scheduler chooses a page containing pending work, the runtime loads it,
-and the device advances each candidate as far as the current page allows.
-The current greedy scheduler favors the page requested by the most distinct
-rays. This spreads the cost of a transfer across rays without counting a ray
-multiple times simply because it has multiple pending branches on that page.
-It is a heuristic: a request count does not predict how many nodes the
-kernel will visit or what the next pass will cost.
+A candidate stores a node and a conservative lower bound on the distance
+at which it can be hit. Each ray's pending stack records its range in a
+flat candidate buffer. Grouping stacks by page is a scheduler decision.
+The scheduler returns an
+optional replacement for each device page slot and an activation flag for
+each stack. The greedy scheduler activates stacks for pages requested by
+the most distinct rays and prefers a resident page when request counts tie.
 
-Each work item starts with its own depth first stack and stops as soon as
-the top pending node is off-page. Leaving that stack intact keeps its size
-bounded by the tree depth. The cost is that a resident node deeper in the
-stack may be deferred as well. The CPU merges closest hits and flattens
-unfinished stacks into candidates for the next pass. This avoids concurrent
-updates to a shared candidate queue or a shared hit record in the kernel,
-at the cost of a host synchronization and compaction step after each pass.
+The FIFO device policy stops at the first missing page. Host compaction
+determines how to preserve the unfinished work:
+
+- *Stack* stops at the first missing page and preserves the remaining stack.
+- *SplitStack* preserves unvisited input and newly generated candidates as
+  separate stacks. Each nonempty stack can be scheduled independently.
+- *Frontier* stops at the same point but makes each pending entry its own
+  stack. This is the default.
+
+The CPU merges closest hits before compacting continuations. A known hit can
+discard a candidate whose distance bound is strictly farther away. Each
+kernel still uses a private hit and stack for each work item, avoiding
+concurrent updates to shared hit records.
 
 The host and device meet at each pass boundary:
 
 ```
-pending = one (ray, root) candidate per ray
-while pending is not empty:
-    page = scheduler.choose(pending)
-    copy_entire_page_to_device(page)
-    in parallel for each c in pending:
-        results[c] = trace_until_off_page(c, page, closest)
+stacks = one root candidate per ray
+while stacks is not empty:
+    swaps, active = scheduler.choose(resident, stacks)
+    apply_page_swaps(resident, swaps)
+    in parallel for each active stack:
+        results[stack] = policy.trace(stack, resident, closest)
     merge_hits_on_cpu(closest, results)
-    pending = flatten_unfinished_stacks_on_cpu(results)
+    stacks = compact(stacks, results, closest)
 ```
-
-The baseline launches work over the entire candidate pool, including
-candidates that immediately stop because their starting node is off-page.
-Keeping candidates grouped by page could reduce that work, but would require
-maintaining those groups as traversal produces new candidates. The current
-loop keeps a single pool and ends when no candidates remain.
 
 === Evaluating the design
 
@@ -197,11 +197,10 @@ pool and the greedy scheduler. Hierarchical trace scopes
 separate construction, page selection, copying, device traversal, and CPU
 compaction so a layout or scheduler comparison can show where time changed.
 
-Pass count and total candidates show how often unfinished work is revisited.
-The fraction of candidates starting on the selected page shows how much of
-a launch can begin traversal. Neither quantity measures nodes visited: one
-candidate may traverse a large subtree, and one ray may leave multiple
-candidates after a pass.
+Pass logs separate pages loaded from pages kept resident and report how
+many queues and candidates ran. Candidate count does not measure nodes
+visited: one candidate may traverse a large subtree, and one ray may leave
+multiple candidates after a pass.
 
 
 = Reference Designs

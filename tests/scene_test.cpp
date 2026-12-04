@@ -4,7 +4,7 @@
 #include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
 #include "raytrace_runtime/bvh/pool/linear.h"
 #include "raytrace_runtime/bvh/pool/tree.h"
-#include "raytrace_runtime/bvh/traverse/mem_scheduler/greedy.h"
+#include "raytrace_runtime/bvh/traverse/scheduler/greedy.h"
 #include "raytrace_runtime/bvh/traverse/traverse.h"
 
 template <rtrt::bvh::SomePool Pool>
@@ -53,60 +53,105 @@ int main() {
   using namespace rtrt;
   CheckPacking(bvh::DFSPool<>{}, { 0, 1, 2, 5, 6, 7, 8, 3, 4 });
   CheckPacking(bvh::BFSPool<>{}, { 0, 1, 2, 5, 6, 3, 4, 7, 8 });
-  Scene scene;
+  std::vector<sycl::float3> vertices;
+  std::vector<sycl::int3> indices;
   std::vector<Ray> rays;
   // Reverse spatial order to exercise in-place partitioning.
   for (int i = 9; i >= 0; --i) {
     const float x = 3.f * i;
-    const int first = scene.vertices.size();
-    scene.vertices.insert(scene.vertices.end(),
-                          {
-                              {     x, 0, 0 },
-                              { x + 1, 0, 0 },
-                              {     x, 1, 0 }
+    const int first = vertices.size();
+    vertices.insert(vertices.end(),
+                    {
+                        {     x, 0, 0 },
+                        { x + 1, 0, 0 },
+                        {     x, 1, 0 }
     });
-    scene.indices.emplace_back(first, first + 1, first + 2);
+    indices.emplace_back(first, first + 1, first + 2);
     rays.push_back({
         { x + .25f, .25f,  1 },
         {        0,    0, -1 }
     });
   }
   // A farther triangle on the same ray must not displace the nearer one.
-  scene.vertices.insert(scene.vertices.end(),
-                        {
-                            { 0, 0, -1 },
-                            { 1, 0, -1 },
-                            { 0, 1, -1 }
+  vertices.insert(vertices.end(),
+                  {
+                      { 0, 0, -1 },
+                      { 1, 0, -1 },
+                      { 0, 1, -1 }
   });
-  scene.indices.emplace_back(30, 31, 32);
+  indices.emplace_back(30, 31, 32);
   rays.push_back({
       { -10, 0,  1 },
       {   0, 0, -1 }
   });
   sycl::queue queue;
-  constexpr bvh::traverse::Config config{ sizeof(bvh::Node) };
-  const auto check_trace = [&](auto pool) {
+  constexpr bvh::traverse::Config one_page{ .page_size = sizeof(bvh::Node),
+                                            .max_page_count = 1 };
+  constexpr bvh::traverse::Config two_pages{ .page_size = sizeof(bvh::Node),
+                                             .max_page_count = 2 };
+  struct TrackingScheduler {
+    bvh::traverse::GreedyScheduler greedy;
+    bool batched = false;
+    bool deferred = false;
+
+    bvh::traverse::Plan Schedule(const bvh::traverse::State& state) {
+      auto plan = greedy.Schedule(state);
+      const auto active = plan.active.get_host_access(sycl::read_write);
+      if (!deferred) {
+        // The first ray hits, so dropping its inactive stack would fail below.
+        active[0] = false;
+        deferred = true;
+      }
+      auto stack_buffer = state.cand_stacks;
+      auto candidate_buffer = state.cand_data;
+      const auto stacks = stack_buffer.get_host_access(sycl::read_only);
+      const auto candidates = candidate_buffer.get_host_access(sycl::read_only);
+      bvh::NodeIdx first = -1;
+      for (std::size_t i = 0; i < active.size(); ++i) {
+        if (!active[i]) continue;
+        const auto page =
+            candidates[stacks[i].top].node_idx / state.page_capacity;
+        if (first < 0) first = page;
+        else batched |= first != page;
+      }
+      return plan;
+    }
+  };
+  const auto check_trace = [&]<bvh::traverse::Config config,
+                               bvh::traverse::Continuation policy>(auto pool) {
     using Pool = decltype(pool);
-    auto input = scene;
+    Scene input{ sycl::buffer<sycl::float3>(vertices.begin(), vertices.end()),
+                 sycl::buffer<sycl::int3>(indices.begin(), indices.end()) };
     bvh::BVH tree(input, bvh::BinnedSAH<8>, std::move(pool));
     if (tree.RootIdx() != 0)
       throw std::runtime_error("Expected the packed root at index zero");
-    bvh::traverse::GreedyScheduler<config> scheduler(tree);
+    TrackingScheduler scheduler;
     auto hits =
-        bvh::traverse::Traverse<config>(rays, input, tree, queue, scheduler);
+        bvh::traverse::Traverse<config, policy, bvh::traverse::device::FIFO>(
+            rays, input, tree, queue, scheduler);
+    if (config.max_page_count > 1 && !scheduler.batched)
+      throw std::runtime_error("Expected multiple page queues in a pass");
+    const auto reordered = input.indices.get_host_access(sycl::read_only);
     for (int i = 0; i < 10; ++i)
-      if (hits[i].tri_idx < 0 || input.indices.at(hits[i].tri_idx).x() != 3 * i
+      if (hits[i].tri_idx < 0 || reordered[hits[i].tri_idx].x() != 3 * i
           || hits[i].distance != 1)
         throw std::runtime_error("Wrong paged hit");
     if (hits.back().distance != std::numeric_limits<float>::infinity()
         || hits.back().tri_idx != -1)
       throw std::runtime_error("Expected miss");
-    Scene empty;
+    Scene empty{ sycl::buffer<sycl::float3>(sycl::range<1>{ 0 }),
+                 sycl::buffer<sycl::int3>(sycl::range<1>{ 0 }) };
     bvh::BVH empty_tree(empty, bvh::BinnedSAH<8>, Pool{});
     if (empty_tree.NodeCnt() != 0 || empty_tree.RootIdx() != -1)
       throw std::runtime_error("Expected an empty packed tree");
   };
-  check_trace(bvh::LinearPool<>{});
-  check_trace(bvh::DFSPool<>{});
-  check_trace(bvh::BFSPool<>{});
+  using bvh::traverse::Continuation;
+  check_trace.operator()<one_page, Continuation::Frontier>(bvh::LinearPool<>{});
+  check_trace.operator()<one_page, Continuation::Frontier>(bvh::DFSPool<>{});
+  check_trace.operator()<one_page, Continuation::Frontier>(bvh::BFSPool<>{});
+  check_trace.operator()<two_pages, Continuation::Stack>(bvh::LinearPool<>{});
+  check_trace.operator()<two_pages, Continuation::SplitStack>(
+      bvh::LinearPool<>{});
+  check_trace.operator()<two_pages, Continuation::Frontier>(
+      bvh::LinearPool<>{});
 }

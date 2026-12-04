@@ -2,45 +2,41 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
-#include <sycl/buffer.hpp>
-#include <sycl/queue.hpp>
 #include <sycl/sycl.hpp>
-#include <sycl/usm.hpp>
 
-#include "raytrace_runtime/bvh/bvh.h"
+#include "page.h"
 #include "raytrace_runtime/bvh/node.h"
-#include "raytrace_runtime/bvh/pool/some_pool.h"
-#include "raytrace_runtime/ray.h"
 
 namespace rtrt::bvh::traverse {
 
-using RayIdx = std::int32_t;
+using RayIdx = std::uint32_t;
 
 struct Candidate {
-  RayIdx ray_idx;
   NodeIdx node_idx;
+  float t_near;
 };
 
-class State {
- public:
-  // device
-  sycl::buffer<Ray> rays_;
-  // shared
-  sycl::buffer<Candidate> candidates_;
-  sycl::buffer<RayIntersection> intersections_;
+using CandIdx = std::uint32_t;
 
-  template <SomePool Pool>
-  State(std::span<const Ray> rays, const BVH<Pool>& bvh) :
-      rays_(rays.begin(), rays.end()),
-      candidates_(sycl::range<1>(rays.size())),
-      intersections_(sycl::range<1>(rays.size())) {
-    auto candidates = candidates_.get_host_access(sycl::write_only);
-    auto hits = intersections_.get_host_access(sycl::write_only);
-    for (size_t i = 0; i < rays.size(); ++i) {
-      candidates[i] = { static_cast<RayIdx>(i), bvh.RootIdx() };
-      hits[i] = RayIntersection{};
-    }
-  }
+struct CandStack {
+  RayIdx ray_idx;
+  // inclusive ranges
+  CandIdx bottom, top;
 };
-} // namespace rtrt::bvh::traverse
+
+/**
+ * Intermediate traversal state.
+ */
+struct State {
+  sycl::buffer<Candidate> cand_data;
+  sycl::buffer<CandStack> cand_stacks;
+  std::vector<Page> pages;
+  PageTable page_table;
+  std::span<const std::span<const Node>> page_ranges;
+  NodeIdx page_capacity;
+  std::size_t ray_count;
+};
+
+}  // namespace rtrt::bvh::traverse

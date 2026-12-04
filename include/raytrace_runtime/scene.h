@@ -1,14 +1,13 @@
 #pragma once
 
-#include <vector>
-
-#include <sycl/sycl.hpp>
+#include <sycl/aliases.hpp>
+#include <sycl/buffer.hpp>
 
 namespace rtrt {
 
 struct Scene {
-  std::vector<sycl::float3> vertices;
-  std::vector<sycl::int3> indices;
+  sycl::buffer<sycl::float3> vertices;
+  sycl::buffer<sycl::int3> indices;
 };
 
 }  // namespace rtrt

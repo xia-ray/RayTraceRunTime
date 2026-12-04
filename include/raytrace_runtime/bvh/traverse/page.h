@@ -11,7 +11,15 @@
 
 namespace rtrt::bvh {
 
-using PageIdx = std::int32_t;
+struct PTE {
+  NodeIdx node_st = 0, node_ed = 0;
+};
+inline bool Contains(const PTE& pte, NodeIdx node_idx) {
+  return pte.node_st <= node_idx && node_idx < pte.node_ed;
+}
+using PageTable = sycl::buffer<PTE>;
+
+using PageIdx = std::uint32_t;
 
 class Page {
  public:
@@ -32,9 +40,10 @@ class Page {
     if (data_) sycl::free(data_, queue_);
   }
 
-  void Load(std::span<const Node> data) {
-    assert(data.size() <= capacity_);
-    queue_.copy(data.data(), data_, data.size()).wait_and_throw();
+  void Load(std::span<const Node> data, std::size_t offset = 0) {
+    assert(offset <= static_cast<std::size_t>(capacity_)
+           && data.size() <= capacity_ - offset);
+    queue_.copy(data.data(), data_ + offset, data.size()).wait_and_throw();
   }
 
   const Node* data() const {
@@ -46,10 +55,5 @@ class Page {
   std::int32_t capacity_;
   Node* data_;
 };
-
-inline PageIdx NodePageLoc(NodeIdx node_idx, std::int32_t page_capacity) {
-  assert(page_capacity > 0);
-  return node_idx / page_capacity;
-}
 
 } // namespace rtrt::bvh

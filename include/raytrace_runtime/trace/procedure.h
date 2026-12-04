@@ -47,7 +47,7 @@ class Procedure {
     logger_(Packet{ std::move(message) });
   }
 
-  Procedure Step(std::string_view step_name) {
+  Procedure Step(std::string_view step_name) const {
     return Procedure{ std::format("{}.{}", name_, step_name), logger_ };
   }
 

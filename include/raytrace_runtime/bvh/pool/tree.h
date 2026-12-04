@@ -10,7 +10,7 @@
 
 namespace rtrt::bvh {
 
-enum class PackOrder {
+enum class PackOrder : bool {
   DFS,
   BFS,
 };

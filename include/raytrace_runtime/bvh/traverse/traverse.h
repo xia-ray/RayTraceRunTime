@@ -1,214 +1,179 @@
 #pragma once
 
-#include <limits>
+#include <algorithm>
+#include <stdexcept>
 #include <vector>
 
-#include <sycl/access/access.hpp>
-#include <sycl/handler.hpp>
-#include <sycl/item.hpp>
-#include <sycl/queue.hpp>
-
+#include "compact.h"
 #include "config.h"
-#include "mem_scheduler/some_mem_scheduler.h"
-#include "raytrace_runtime/bvh/bvh.h"
-#include "raytrace_runtime/bvh/page.h"
-#include "raytrace_runtime/bvh/pool/some_pool.h"
-#include "raytrace_runtime/ray.h"
-#include "raytrace_runtime/trace/procedure.h"
-#include "state.h"
+#include "device/pass.h"
+#include "device/policy/fifo.h"
+#include "scheduler/some_scheduler.h"
 
 namespace rtrt::bvh::traverse {
 
-inline bool ValidRay(const Ray& ray) {
-  bool nonzero = false;
-  for (int axis = 0; axis < 3; ++axis) {
-    if (!sycl::isfinite(ray.position[axis])
-        || !sycl::isfinite(ray.direction[axis]))
-      return false;
-    nonzero = nonzero || ray.direction[axis] != 0;
+struct Dispatch {
+  std::vector<PTE> pages;
+  std::vector<std::size_t> active;
+};
+
+inline Dispatch PrepareDispatch(State& state, Plan& plan) {
+  if (plan.page_swaps.size() != state.pages.size()
+      || plan.active.size() != state.cand_stacks.size())
+    throw std::logic_error(
+        "Schedule returned the wrong number of swaps or flags");
+
+  const auto old = state.page_table.get_host_access(sycl::read_only);
+  Dispatch dispatch{
+    { old.begin(), old.end() },
+    {}
+  };
+  std::vector<bool> resident(state.page_ranges.size());
+  for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
+    if (const auto swap = plan.page_swaps[slot]) {
+      const auto found = std::find_if(
+          state.page_ranges.begin(), state.page_ranges.end(), [&](auto page) {
+            return page.data() == swap->data() && page.size() == swap->size();
+          });
+      if (found == state.page_ranges.end())
+        throw std::logic_error("Schedule returned an unknown page");
+      const auto first = static_cast<NodeIdx>(found - state.page_ranges.begin())
+                       * state.page_capacity;
+      dispatch.pages[slot] = { first,
+                               first + static_cast<NodeIdx>(swap->size()) };
+    }
+    const auto pte = dispatch.pages[slot];
+    if (pte.node_st == pte.node_ed) continue;
+    const auto page = pte.node_st / state.page_capacity;
+    if (resident[page])
+      throw std::logic_error("Schedule made a page resident more than once");
+    resident[page] = true;
   }
-  return nonzero;
+  const auto active = plan.active.get_host_access(sycl::read_only);
+  const auto stacks = state.cand_stacks.get_host_access(sycl::read_only);
+  const auto data = state.cand_data.get_host_access(sycl::read_only);
+  for (std::size_t i = 0; i < active.size(); ++i) {
+    if (!active[i]) continue;
+    if (!resident[data[stacks[i].top].node_idx / state.page_capacity])
+      throw std::logic_error("Schedule activated a stack without its top page");
+    dispatch.active.push_back(i);
+  }
+  if (dispatch.active.empty())
+    throw std::logic_error("Schedule did not activate any work");
+  return dispatch;
 }
 
-// Nearest forward ray parameter, or infinity on a miss. Zero direction
-// components require an explicit slab check to avoid 0 * infinity on slab
-// boundaries.
-inline float RayAABBIntersect(const Ray& ray, const AABB& box) {
-  float near_t = 0, far_t = std::numeric_limits<float>::infinity();
-  for (int axis = 0; axis < 3; ++axis) {
-    if (ray.direction[axis] == 0) {
-      if (ray.position[axis] < box.lb[axis]
-          || ray.position[axis] > box.ub[axis])
-        return std::numeric_limits<float>::infinity();
-    } else {
-      const float a = (box.lb[axis] - ray.position[axis]) / ray.direction[axis];
-      const float b = (box.ub[axis] - ray.position[axis]) / ray.direction[axis];
-      near_t = sycl::fmax(near_t, sycl::fmin(a, b));
-      far_t = sycl::fmin(far_t, sycl::fmax(a, b));
-      if (near_t > far_t) return std::numeric_limits<float>::infinity();
-    }
+inline std::size_t LoadPages(State& state, const Dispatch& dispatch) {
+  auto table = state.page_table.get_host_access(sycl::read_write);
+  std::size_t loaded = 0;
+  for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
+    const auto page = dispatch.pages[slot];
+    if (page.node_st == table[slot].node_st
+        && page.node_ed == table[slot].node_ed)
+      continue;
+    state.pages[slot].Load(
+        state.page_ranges[page.node_st / state.page_capacity]);
+    table[slot] = page;
+    ++loaded;
   }
-  return near_t;
+  return loaded;
 }
-template <class Vertices, class Indices>
-inline void IntersectTriangle(const Ray& ray,
-                              int32_t triangle,
-                              const Vertices& vertices,
-                              const Indices& indices,
-                              RayIntersection& hit) {
-  const auto corners = indices[triangle];
-  const auto a = vertices[corners.x()];
-  const auto e1 = vertices[corners.y()] - a;
-  const auto e2 = vertices[corners.z()] - a;
-  const auto p = sycl::cross(ray.direction, e2);
-  const float determinant = sycl::dot(e1, p);
-  if (determinant == 0 || !sycl::isfinite(determinant)) return;
-  const auto relative = ray.position - a;
-  const float u = sycl::dot(relative, p) / determinant;
-  if (!(u >= 0 && u <= 1)) return;
-  const auto q = sycl::cross(relative, e1);
-  const float v = sycl::dot(ray.direction, q) / determinant;
-  if (!(v >= 0 && u + v <= 1)) return;
-  const float distance = sycl::dot(e2, q) / determinant;
-  if (!(distance >= 0) || !sycl::isfinite(distance)) return;
-  if (distance > hit.distance
-      || (distance == hit.distance && triangle >= hit.tri_idx))
-    return;
-  const auto normal = sycl::cross(e1, e2);
-  const float scale =
-      sycl::fmax(sycl::fabs(normal.x()),
-                 sycl::fmax(sycl::fabs(normal.y()), sycl::fabs(normal.z())));
-  if (!(scale > 0) || !sycl::isfinite(scale)) return;
-  hit = { distance,
-          ray.position + distance * ray.direction,
-          triangle,
-          sycl::normalize(normal / scale) };
-}
+
 template <Config kConfig,
-          SomeMemScheduler MemScheduler,
+          Continuation Mode = Continuation::Frontier,
+          device::SomePolicy Policy = device::FIFO,
+          SomeScheduler Scheduler,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
 std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                                       const Scene& scene,
                                       const BVH<Pool>& bvh,
                                       sycl::queue& queue,
-                                      MemScheduler&& mem_scheduler,
+                                      Scheduler&& scheduler = {},
                                       Logger&& logger = {}) {
   trace::Procedure procedure{ "bvh.traverse", logger };
   if (rays.empty()) return {};
-  if (rays.size() > INT32_MAX) throw std::length_error("Too many rays");
-  if (bvh.NodeCnt() == 0) return std::vector<RayIntersection>(rays.size());
-  const auto page_capacity = PageCapacity(kConfig, bvh.NodeCnt());
-  procedure.Log("rays={} nodes={} page_capacity_nodes={}",
+  if (rays.size() > std::numeric_limits<CandIdx>::max())
+    throw std::length_error("Too many rays");
+  if (!bvh.NodeCnt()) return std::vector<RayIntersection>(rays.size());
+
+  const auto capacity = PageCapacity(kConfig, bvh.NodeCnt());
+  const auto page_count = 1 + (bvh.NodeCnt() - 1) / capacity;
+  const auto slot_count = kConfig.max_page_count == -1 ?
+                              page_count :
+                              std::min(page_count, kConfig.max_page_count);
+  std::vector<std::span<const Node>> page_ranges;
+  page_ranges.reserve(page_count);
+  for (NodeIdx i = 0; i < page_count; ++i) {
+    const auto first = i * capacity;
+    page_ranges.push_back(bvh.NodeRange(
+        first, first + std::min(capacity, bvh.NodeCnt() - first)));
+  }
+  Context<Pool> context{
+    scene,
+    bvh,
+    sycl::buffer<Ray>(rays.begin(), rays.end()),
+    sycl::buffer<RayIntersection>(sycl::range<1>{ rays.size() }
+    ),
+    { sycl::buffer<Candidate>(sycl::range<1>{ rays.size() }),
+                                                 sycl::buffer<CandStack>(sycl::range<1>{ rays.size() }),
+                                                 {},
+                                                 PageTable(sycl::range<1>{ static_cast<std::size_t>(slot_count) }),
+                                                 page_ranges, capacity,
+                                                 rays.size() },
+    {},
+    {},
+    queue
+  };
+  auto& state = context.state;
+  state.pages.reserve(slot_count);
+  for (NodeIdx slot = 0; slot < slot_count; ++slot)
+    state.pages.emplace_back(capacity, queue);
+  {
+    auto table = state.page_table.get_host_access(sycl::write_only);
+    std::fill(table.begin(), table.end(), PTE{});
+    auto hits = context.closest.get_host_access(sycl::write_only);
+    auto candidates = state.cand_data.get_host_access(sycl::write_only);
+    auto stacks = state.cand_stacks.get_host_access(sycl::write_only);
+    for (std::size_t i = 0; i < rays.size(); ++i) {
+      const auto index = static_cast<CandIdx>(i);
+      candidates[i] = { bvh.RootIdx(), 0 };
+      stacks[i] = { index, index, index };
+      hits[i] = RayIntersection{};
+    }
+  }
+
+  procedure.Log("rays={} nodes={} page_capacity_nodes={} max_resident_pages={}",
                 rays.size(),
                 bvh.NodeCnt(),
-                page_capacity);
-  State state{ rays, bvh };
-  Page page{ page_capacity, queue };
-  sycl::buffer<sycl::float3> vertices(scene.vertices.begin(),
-                                      scene.vertices.end());
-  sycl::buffer<sycl::int3> indices(scene.indices.begin(), scene.indices.end());
-  const size_t depth = bvh.MaxDepth();
-  while (state.candidates_.size()) {
+                capacity,
+                slot_count);
+  while (true) {
     auto pass = procedure.Step("pass");
-    const auto selected = [&] {
-      auto phase = pass.Step("select_page");
-      return mem_scheduler.SelectNextPage(state);
+    const auto dispatch = [&] {
+      auto step = pass.Step("schedule");
+      context.plan.emplace(scheduler.Schedule(state));
+      return PrepareDispatch(state, *context.plan);
     }();
-    if (selected < 0 || selected > (bvh.NodeCnt() - 1) / page_capacity)
-      throw std::out_of_range("Invalid page selected");
-    const NodeIdx first = selected * page_capacity;
-    const NodeIdx end = first + std::min(page_capacity, bvh.NodeCnt() - first);
-    {
-      auto phase = pass.Step("load_page");
-      page.Load(bvh.NodeRange(first, end));
-    }
-    const Node* nodes = page.data();
-    const size_t count = state.candidates_.size();
-    sycl::buffer<NodeIdx, 2> new_cands(sycl::range<2>{ count, depth });
-    sycl::buffer<size_t> new_counts{ sycl::range<1>(count) };
-    sycl::buffer<RayIntersection> new_hits{ sycl::range<1>(count) };
-    {
-      auto phase = pass.Step("trace_page");
-      queue
-          .submit([&](sycl::handler& handle) {
-            sycl::accessor rays{ state.rays_, handle, sycl::read_only };
-            sycl::accessor candidates{ state.candidates_,
-                                       handle,
-                                       sycl::read_only };
-            sycl::accessor closest{ state.intersections_,
-                                    handle,
-                                    sycl::read_only };
-            sycl::accessor vert{ vertices, handle, sycl::read_only };
-            sycl::accessor idx{ indices, handle, sycl::read_only };
-            sycl::accessor stacks{ new_cands, handle, sycl::read_write };
-            sycl::accessor counts{ new_counts, handle, sycl::write_only };
-            sycl::accessor hits{ new_hits, handle, sycl::write_only };
-            handle.parallel_for(sycl::range<1>(count), [=](sycl::id<1> tid) {
-              const auto candidate = candidates[tid];
-              const Ray ray = rays[candidate.ray_idx];
-              auto hit = closest[candidate.ray_idx];
-              size_t size = ValidRay(ray) ? 1 : 0;
-              auto stack = stacks[tid[0]];
-              stack[0] = candidate.node_idx;
-              while (size) {
-                NodeIdx id = stack[size - 1];
-                if (id < first || id >= end) break;
-                --size;
-                const Node node = nodes[id - first];
-                const float dist = RayAABBIntersect(ray, { node.lb, node.ub });
-                if (!sycl::isfinite(dist) || dist > hit.distance) continue;
-                if (node.tri_cnt > 0) {
-                  for (int32_t i = 0; i < node.tri_cnt; ++i)
-                    IntersectTriangle(ray, node.tri_st + i, vert, idx, hit);
-                } else {
-                  stack[size++] = node.child_st + 1;
-                  stack[size++] = node.child_st;
-                }
-              }
-              counts[tid] = size;
-              hits[tid] = hit;
-            });
-          })
-          .wait_and_throw();
-    }
-
-    std::vector<Candidate> next;
-    size_t on_page_count = 0;
-    {
-      auto phase = pass.Step("compact");
-      auto input = state.candidates_.get_host_access(sycl::read_only);
-      auto closest = state.intersections_.get_host_access(sycl::read_write);
-      auto stacks = new_cands.get_host_access(sycl::read_only);
-      auto counts = new_counts.get_host_access(sycl::read_only);
-      auto hits = new_hits.get_host_access(sycl::read_only);
-      for (size_t i = 0; i < count; ++i) {
-        const auto candidate = input[i];
-        on_page_count +=
-            first <= candidate.node_idx && candidate.node_idx < end;
-        auto& best = closest[candidate.ray_idx];
-        const auto hit = hits[i];
-        if (hit.distance < best.distance
-            || (hit.distance == best.distance && hit.tri_idx < best.tri_idx))
-          best = hit;
-        // An off-page input already appears in its output stack.
-        for (size_t j = counts[i]; j > 0; --j)
-          next.push_back({ candidate.ray_idx, stacks[i][j - 1] });
-      }
-      if (on_page_count == 0)
-        throw std::logic_error(
-            "Scheduler selected a page without pending work");
-    }
-    pass.Log("page={} page_nodes={} candidates={} on_page={} next={}",
-             selected,
-             end - first,
-             count,
-             on_page_count,
-             next.size());
-    if (next.empty()) break;
-    state.candidates_ = sycl::buffer<Candidate>(next.begin(), next.end());
+    const auto loaded = [&] {
+      auto step = pass.Step("load_pages");
+      return LoadPages(state, dispatch);
+    }();
+    device::Pass<Policy>(context, dispatch.active, pass);
+    const auto pending = [&] {
+      auto step = pass.Step("compact");
+      return Compact<Mode>(context, dispatch.active);
+    }();
+    context.pass_output.reset();
+    context.plan.reset();
+    pass.Log("loaded={} active={} pending={}",
+             loaded,
+             dispatch.active.size(),
+             pending);
+    if (!pending) break;
   }
-  auto hits = state.intersections_.get_host_access(sycl::read_only);
+  const auto hits = context.closest.get_host_access(sycl::read_only);
   return { hits.begin(), hits.end() };
 }
+
 } // namespace rtrt::bvh::traverse

@@ -7,11 +7,8 @@ This happens in the framework universally independent of the scheduler.
 ## More powerful **scheduler**: Schedule **page swap** & **job** combinations
 
 ```cpp
-struct PageBluePrint {
-  span<Node> nodes;
-};
 struct Plan {
-  vector<span<Node>> nodes;
+  vector<span<Node>> pages;
 };
 class Scheduler {
   Schedule();
