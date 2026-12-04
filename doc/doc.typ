@@ -136,22 +136,18 @@ descendants on the right; BFS packs one level at a time. The parent indices
 are only needed on the host during packing. Both layouts use the same
 `ContinuousPackedPool` format for traversal.
 
-The runtime configures a page size in bytes and a maximum number of resident
-pages. A limit of `-1` allows all pages to be resident. It copies full pages
-into reusable device slots, retaining pages that
-the next schedule still needs. These settings bound resident BVH node memory;
-geometry, rays, hits, and scratch space are separate. A page loaded for the
-first time during a pass still incurs a full copy even if only a few nodes
-are visited.
+The runtime configures the capacity of each device slot in bytes and a
+maximum number of resident pages. A limit of `-1` provides enough slots
+to fit the packed tree. These settings bound resident BVH node memory;
+geometry, rays, hits, and scratch space are separate.
 
-*The paging contract is subject to change.* Pages currently correspond to
-contiguous ranges of host node indices, with a uniform capacity derived from
-the configured page size and a potentially shorter final page. The pool can
-influence membership through node placement, but it does not define page
-boundaries. This makes a page cheap to identify and copy. Pool-defined pages
-or pages that gather noncontiguous nodes are possible directions; either
-would require the scheduler, transfer code, and kernel to share a different
-mapping from node to page.
+*The paging contract is subject to change.* The scheduler can load any
+nonempty contiguous range from the packed node array that fits in a slot.
+Node indices stay stable when the ranges change. The default greedy
+scheduler still uses fixed chunks, but a treelet packer can place related
+nodes together and expose their ranges to a cooperating scheduler. That
+scheduler can choose which ranges to load or combine adjacent treelets
+when they fit in one slot.
 
 == Traverse
 

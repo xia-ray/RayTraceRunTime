@@ -26,6 +26,10 @@ class BVH {
   std::span<const Node> NodeRange(NodeIdx node_st, NodeIdx node_ed) const {
     return packed_.Range(node_st, node_ed);
   }
+  // Exposes layout metadata for schedulers that cooperate with a packing pool.
+  const typename Pool::PackedPool& Packed() const {
+    return packed_;
+  }
   std::int32_t NodeCnt() const {
     return packed_.NodeCnt();
   }

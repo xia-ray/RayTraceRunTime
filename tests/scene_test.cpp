@@ -49,6 +49,67 @@ void CheckPacking(Pool pool, const std::array<rtrt::bvh::NodeIdx, 9>& order) {
   }
 }
 
+namespace {
+
+namespace bvh = rtrt::bvh;
+
+struct TrackingScheduler {
+  bvh::traverse::GreedyScheduler greedy;
+  bool batched = false;
+  bool deferred = false;
+
+  template <bvh::SomePool Pool>
+  bvh::traverse::Plan Schedule(const bvh::traverse::State<Pool>& state) {
+    auto plan = greedy.Schedule(state);
+    const auto active = plan.active.get_host_access(sycl::read_write);
+    if (!deferred) {
+      // The first ray hits, so dropping its inactive stack would fail below.
+      active[0] = false;
+      deferred = true;
+    }
+    auto stack_buffer = state.cand_stacks;
+    auto candidate_buffer = state.cand_data;
+    const auto stacks = stack_buffer.get_host_access(sycl::read_only);
+    const auto candidates = candidate_buffer.get_host_access(sycl::read_only);
+    bvh::NodeIdx first = -1;
+    for (std::size_t i = 0; i < active.size(); ++i) {
+      if (!active[i]) continue;
+      const auto page =
+          candidates[stacks[i].top].node_idx / state.page_capacity;
+      if (first < 0) first = page;
+      else batched |= first != page;
+    }
+    return plan;
+  }
+};
+struct RangeScheduler {
+  bool unaligned = false;
+
+  template <bvh::SomePool Pool>
+  bvh::traverse::Plan Schedule(const bvh::traverse::State<Pool>& state) {
+    auto stacks_buffer = state.cand_stacks;
+    auto data_buffer = state.cand_data;
+    const auto stacks = stacks_buffer.get_host_access(sycl::read_only);
+    const auto data = data_buffer.get_host_access(sycl::read_only);
+    const auto first = data[stacks[0].top].node_idx;
+    const bvh::PTE range{ first,
+                          first
+                              + std::min<bvh::NodeIdx>(
+                                  state.page_capacity,
+                                  state.bvh.NodeCnt() - first) };
+    unaligned |= first % state.page_capacity != 0;
+    bvh::traverse::Plan plan{
+      { range }, sycl::buffer<bool>(sycl::range<1>{ stacks.size() })
+    };
+    auto active = plan.active.get_host_access(sycl::write_only);
+    for (std::size_t i = 0; i < stacks.size(); ++i)
+      active[i] = bvh::Contains(range, data[stacks[i].top].node_idx);
+    return plan;
+  }
+};
+
+}  // namespace
+
 int main() {
   using namespace rtrt;
   CheckPacking(bvh::DFSPool<>{}, { 0, 1, 2, 5, 6, 7, 8, 3, 4 });
@@ -89,48 +150,25 @@ int main() {
                                             .max_page_count = 1 };
   constexpr bvh::traverse::Config two_pages{ .page_size = sizeof(bvh::Node),
                                              .max_page_count = 2 };
-  struct TrackingScheduler {
-    bvh::traverse::GreedyScheduler greedy;
-    bool batched = false;
-    bool deferred = false;
-
-    bvh::traverse::Plan Schedule(const bvh::traverse::State& state) {
-      auto plan = greedy.Schedule(state);
-      const auto active = plan.active.get_host_access(sycl::read_write);
-      if (!deferred) {
-        // The first ray hits, so dropping its inactive stack would fail below.
-        active[0] = false;
-        deferred = true;
-      }
-      auto stack_buffer = state.cand_stacks;
-      auto candidate_buffer = state.cand_data;
-      const auto stacks = stack_buffer.get_host_access(sycl::read_only);
-      const auto candidates = candidate_buffer.get_host_access(sycl::read_only);
-      bvh::NodeIdx first = -1;
-      for (std::size_t i = 0; i < active.size(); ++i) {
-        if (!active[i]) continue;
-        const auto page =
-            candidates[stacks[i].top].node_idx / state.page_capacity;
-        if (first < 0) first = page;
-        else batched |= first != page;
-      }
-      return plan;
-    }
-  };
   const auto check_trace = [&]<bvh::traverse::Config config,
-                               bvh::traverse::Continuation policy>(auto pool) {
+                               bvh::traverse::Continuation policy,
+                               typename Scheduler = TrackingScheduler>(
+                               auto pool, Scheduler scheduler = {}) {
     using Pool = decltype(pool);
     Scene input{ sycl::buffer<sycl::float3>(vertices.begin(), vertices.end()),
                  sycl::buffer<sycl::int3>(indices.begin(), indices.end()) };
     bvh::BVH tree(input, bvh::BinnedSAH<8>, std::move(pool));
     if (tree.RootIdx() != 0)
       throw std::runtime_error("Expected the packed root at index zero");
-    TrackingScheduler scheduler;
     auto hits =
         bvh::traverse::Traverse<config, policy, bvh::traverse::device::FIFO>(
             rays, input, tree, queue, scheduler);
-    if (config.max_page_count > 1 && !scheduler.batched)
+    if constexpr (std::same_as<Scheduler, RangeScheduler>) {
+      if (!scheduler.unaligned)
+        throw std::runtime_error("Expected an unaligned page replacement");
+    } else if (config.max_page_count > 1 && !scheduler.batched) {
       throw std::runtime_error("Expected multiple page queues in a pass");
+    }
     const auto reordered = input.indices.get_host_access(sycl::read_only);
     for (int i = 0; i < 10; ++i)
       if (hits[i].tri_idx < 0 || reordered[hits[i].tri_idx].x() != 3 * i
@@ -154,4 +192,9 @@ int main() {
       bvh::LinearPool<>{});
   check_trace.operator()<two_pages, Continuation::Frontier>(
       bvh::LinearPool<>{});
+  constexpr bvh::traverse::Config arbitrary_range{ .page_size =
+                                                       3 * sizeof(bvh::Node),
+                                                   .max_page_count = 1 };
+  check_trace.operator()<arbitrary_range, Continuation::Stack>(
+      bvh::LinearPool<>{}, RangeScheduler{});
 }

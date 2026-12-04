@@ -10,7 +10,8 @@ namespace rtrt::bvh::traverse {
 
 struct Config {
   std::int32_t page_size = -1; // Bytes per page; -1 fits the entire tree.
-  std::int32_t max_page_count = -1; // -1 allows all pages to be resident.
+  std::int32_t max_page_count =
+      -1; // -1 sizes slots to fit the whole packed tree.
 };
 
 constexpr int32_t PageCapacity(Config config, std::int32_t node_cnt) {

@@ -9,7 +9,8 @@ namespace rtrt::bvh::traverse {
 
 class GreedyScheduler {
  public:
-  Plan Schedule(const State& state) {
+  template <SomePool Pool>
+  Plan Schedule(const State<Pool>& state) {
     auto input = state.cand_data;
     auto work = state.cand_stacks;
     auto table = state.page_table;
@@ -23,11 +24,24 @@ class GreedyScheduler {
     };
     const auto slot_count = state.pages.size();
     std::vector<Request> requests;
-    for (std::size_t page = 0; page < state.page_ranges.size(); ++page)
+    const auto node_count = state.bvh.NodeCnt();
+    const auto capacity = state.page_capacity;
+    const auto page_count = 1 + (node_count - 1) / capacity;
+    const auto page_range = [&](std::size_t page) {
+      const auto first = static_cast<NodeIdx>(page) * capacity;
+      return PTE{ first, first + std::min(capacity, node_count - first) };
+    };
+    for (std::size_t page = 0; page < static_cast<std::size_t>(page_count);
+         ++page)
       requests.push_back({ page, 0, slot_count });
-    for (std::size_t slot = 0; slot < slot_count; ++slot)
-      if (resident[slot].node_st < resident[slot].node_ed)
-        requests[resident[slot].node_st / state.page_capacity].slot = slot;
+    for (std::size_t slot = 0; slot < slot_count; ++slot) {
+      const auto entry = resident[slot];
+      const auto page = entry.node_st / capacity;
+      const auto expected = page_range(page);
+      if (entry.node_st == expected.node_st
+          && entry.node_ed == expected.node_ed)
+        requests[page].slot = slot;
+    }
 
     const auto requested_page = [&](std::size_t i) {
       return candidates[stacks[i].top].node_idx / state.page_capacity;
@@ -67,7 +81,7 @@ class GreedyScheduler {
       const auto request = requests[i];
       if (request.slot < slot_count) continue;
       while (keep[slot]) ++slot;
-      plan.page_swaps[slot++] = state.page_ranges[request.page];
+      plan.page_swaps[slot++] = page_range(request.page);
     }
     auto active = plan.active.get_host_access(sycl::write_only);
     for (std::size_t i = 0; i < stacks.size(); ++i)
@@ -75,7 +89,5 @@ class GreedyScheduler {
     return plan;
   }
 };
-
-static_assert(SomeScheduler<GreedyScheduler>);
 
 } // namespace rtrt::bvh::traverse

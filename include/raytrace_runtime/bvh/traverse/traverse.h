@@ -17,7 +17,9 @@ struct Dispatch {
   std::vector<std::size_t> active;
 };
 
-inline Dispatch PrepareDispatch(State& state, Plan& plan) {
+template <SomePool Pool>
+Dispatch PrepareDispatch(State<Pool>& state) {
+  auto& plan = *state.plan;
   if (plan.page_swaps.size() != state.pages.size()
       || plan.active.size() != state.cand_stacks.size())
     throw std::logic_error(
@@ -28,34 +30,40 @@ inline Dispatch PrepareDispatch(State& state, Plan& plan) {
     { old.begin(), old.end() },
     {}
   };
-  std::vector<bool> resident(state.page_ranges.size());
+  std::vector<PTE> resident;
   for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
     if (const auto swap = plan.page_swaps[slot]) {
-      const auto found = std::find_if(
-          state.page_ranges.begin(), state.page_ranges.end(), [&](auto page) {
-            return page.data() == swap->data() && page.size() == swap->size();
-          });
-      if (found == state.page_ranges.end())
-        throw std::logic_error("Schedule returned an unknown page");
-      const auto first = static_cast<NodeIdx>(found - state.page_ranges.begin())
-                       * state.page_capacity;
-      dispatch.pages[slot] = { first,
-                               first + static_cast<NodeIdx>(swap->size()) };
+      if (swap->node_st < 0 || swap->node_ed <= swap->node_st
+          || swap->node_ed > state.bvh.NodeCnt()
+          || swap->node_ed - swap->node_st > state.page_capacity)
+        throw std::logic_error(
+            "Scheduled range is outside the packed pool or slot capacity");
+      dispatch.pages[slot] = *swap;
     }
     const auto pte = dispatch.pages[slot];
-    if (pte.node_st == pte.node_ed) continue;
-    const auto page = pte.node_st / state.page_capacity;
-    if (resident[page])
-      throw std::logic_error("Schedule made a page resident more than once");
-    resident[page] = true;
+    if (pte.node_st != pte.node_ed) resident.push_back(pte);
   }
+  // Merge overlapping ranges only for validation; device slots stay unchanged.
+  std::ranges::sort(resident, {}, &PTE::node_st);
+  std::size_t merged = 0;
+  for (const auto range : resident) {
+    if (merged && range.node_st <= resident[merged - 1].node_ed)
+      resident[merged - 1].node_ed =
+          std::max(resident[merged - 1].node_ed, range.node_ed);
+    else resident[merged++] = range;
+  }
+  resident.resize(merged);
   const auto active = plan.active.get_host_access(sycl::read_only);
   const auto stacks = state.cand_stacks.get_host_access(sycl::read_only);
   const auto data = state.cand_data.get_host_access(sycl::read_only);
   for (std::size_t i = 0; i < active.size(); ++i) {
     if (!active[i]) continue;
-    if (!resident[data[stacks[i].top].node_idx / state.page_capacity])
-      throw std::logic_error("Schedule activated a stack without its top page");
+    const auto node = data[stacks[i].top].node_idx;
+    const auto end =
+        std::ranges::upper_bound(resident, node, {}, &PTE::node_st);
+    if (end == resident.begin() || !Contains(*(end - 1), node))
+      throw std::logic_error(
+          "Schedule activated a stack without its top node resident");
     dispatch.active.push_back(i);
   }
   if (dispatch.active.empty())
@@ -63,7 +71,8 @@ inline Dispatch PrepareDispatch(State& state, Plan& plan) {
   return dispatch;
 }
 
-inline std::size_t LoadPages(State& state, const Dispatch& dispatch) {
+template <SomePool Pool>
+std::size_t LoadPages(State<Pool>& state, const Dispatch& dispatch) {
   auto table = state.page_table.get_host_access(sycl::read_write);
   std::size_t loaded = 0;
   for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
@@ -71,8 +80,7 @@ inline std::size_t LoadPages(State& state, const Dispatch& dispatch) {
     if (page.node_st == table[slot].node_st
         && page.node_ed == table[slot].node_ed)
       continue;
-    state.pages[slot].Load(
-        state.page_ranges[page.node_st / state.page_capacity]);
+    state.pages[slot].Load(state.bvh.NodeRange(page.node_st, page.node_ed));
     table[slot] = page;
     ++loaded;
   }
@@ -82,9 +90,10 @@ inline std::size_t LoadPages(State& state, const Dispatch& dispatch) {
 template <Config kConfig,
           Continuation Mode = Continuation::Frontier,
           device::SomePolicy Policy = device::FIFO,
-          SomeScheduler Scheduler,
+          typename Scheduler,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
+requires SomeScheduler<Scheduler, Pool>
 std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                                       const Scene& scene,
                                       const BVH<Pool>& bvh,
@@ -101,29 +110,23 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
   const auto page_count = 1 + (bvh.NodeCnt() - 1) / capacity;
   const auto slot_count = kConfig.max_page_count == -1 ?
                               page_count :
-                              std::min(page_count, kConfig.max_page_count);
-  std::vector<std::span<const Node>> page_ranges;
-  page_ranges.reserve(page_count);
-  for (NodeIdx i = 0; i < page_count; ++i) {
-    const auto first = i * capacity;
-    page_ranges.push_back(bvh.NodeRange(
-        first, first + std::min(capacity, bvh.NodeCnt() - first)));
-  }
+                              std::min(bvh.NodeCnt(), kConfig.max_page_count);
   Context<Pool> context{
-    scene,
-    bvh,
-    sycl::buffer<Ray>(rays.begin(), rays.end()),
-    sycl::buffer<RayIntersection>(sycl::range<1>{ rays.size() }
-    ),
-    { sycl::buffer<Candidate>(sycl::range<1>{ rays.size() }),
-                                                 sycl::buffer<CandStack>(sycl::range<1>{ rays.size() }),
-                                                 {},
-                                                 PageTable(sycl::range<1>{ static_cast<std::size_t>(slot_count) }),
-                                                 page_ranges, capacity,
-                                                 rays.size() },
-    {},
-    {},
-    queue
+    .scene = scene,
+    .rays = sycl::buffer<Ray>(rays.begin(), rays.end()),
+    .closest = sycl::buffer<RayIntersection>(sycl::range<1>{ rays.size() }),
+    .state = {
+      .bvh = bvh,
+      .cand_data = sycl::buffer<Candidate>(sycl::range<1>{ rays.size() }),
+      .cand_stacks = sycl::buffer<CandStack>(sycl::range<1>{ rays.size() }),
+      .pages = {},
+      .page_table = PageTable(sycl::range<1>{ static_cast<std::size_t>(slot_count) }),
+      .plan = {},
+      .page_capacity = capacity,
+      .ray_count = rays.size(),
+    },
+    .pass_output = {},
+    .queue = queue,
   };
   auto& state = context.state;
   state.pages.reserve(slot_count);
@@ -152,8 +155,8 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
     auto pass = procedure.Step("pass");
     const auto dispatch = [&] {
       auto step = pass.Step("schedule");
-      context.plan.emplace(scheduler.Schedule(state));
-      return PrepareDispatch(state, *context.plan);
+      state.plan.emplace(scheduler.Schedule(state));
+      return PrepareDispatch(state);
     }();
     const auto loaded = [&] {
       auto step = pass.Step("load_pages");
@@ -165,7 +168,7 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
       return Compact<Mode>(context, dispatch.active);
     }();
     context.pass_output.reset();
-    context.plan.reset();
+    state.plan.reset();
     pass.Log("loaded={} active={} pending={}",
              loaded,
              dispatch.active.size(),
@@ -176,4 +179,4 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
   return { hits.begin(), hits.end() };
 }
 
-} // namespace rtrt::bvh::traverse
+}  // namespace rtrt::bvh::traverse

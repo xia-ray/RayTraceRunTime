@@ -1,18 +1,17 @@
 #pragma once
 
 #include <optional>
-#include <span>
 #include <vector>
 
 #include <sycl/sycl.hpp>
 
-#include "raytrace_runtime/bvh/node.h"
+#include "../page.h"
 
 namespace rtrt::bvh::traverse {
 
 struct Plan {
-  // One optional replacement per slot; nullopt keeps the current page.
-  std::vector<std::optional<std::span<const Node>>> page_swaps;
+  // Half-open packed node range per slot; nullopt keeps the current range.
+  std::vector<std::optional<PTE>> page_swaps;
   // One flag per input stack.
   sycl::buffer<bool> active;
 };

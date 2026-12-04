@@ -19,7 +19,7 @@ void Pass(Context<Pool>& context,
   auto proc = outer_proc.Step("device_pass");
   auto& state = context.state;
   const auto count = active.size();
-  const auto depth = static_cast<std::size_t>(context.bvh.MaxDepth());
+  const auto depth = static_cast<std::size_t>(state.bvh.MaxDepth());
   if (depth > std::numeric_limits<std::size_t>::max() / count)
     throw std::length_error("Traversal stack size overflow");
 
