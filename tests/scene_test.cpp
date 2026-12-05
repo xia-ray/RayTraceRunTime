@@ -4,7 +4,9 @@
 #include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
 #include "raytrace_runtime/bvh/pool/linear.h"
 #include "raytrace_runtime/bvh/pool/tree.h"
+#include "raytrace_runtime/bvh/pool/treelet.h"
 #include "raytrace_runtime/bvh/traverse/scheduler/greedy.h"
+#include "raytrace_runtime/bvh/traverse/scheduler/treelet.h"
 #include "raytrace_runtime/bvh/traverse/traverse.h"
 
 template <rtrt::bvh::SomePool Pool>
@@ -160,14 +162,31 @@ int main() {
     bvh::BVH tree(input, bvh::BinnedSAH<8>, std::move(pool));
     if (tree.RootIdx() != 0)
       throw std::runtime_error("Expected the packed root at index zero");
+    if constexpr (std::same_as<Scheduler, bvh::traverse::TreeletScheduler>) {
+      const auto bounds = tree.Packed().TreeletBoundaries();
+      if (bounds.size() < 3 || bounds.front() != 0
+          || bounds.back() != tree.NodeCnt())
+        throw std::runtime_error(
+            "Expected multiple treelets covering the tree");
+      for (std::size_t i = 1; i < bounds.size(); ++i) {
+        if (bounds[i] <= bounds[i - 1] || bounds[i] - bounds[i - 1] > 5)
+          throw std::runtime_error("Invalid treelet size");
+        for (const auto& node : tree.NodeRange(bounds[i - 1], bounds[i]))
+          if (node.tri_cnt < 0
+              && std::binary_search(
+                  bounds.begin(), bounds.end(), node.child_st + 1))
+            throw std::runtime_error("Treelet boundary split a sibling pair");
+      }
+    }
     auto hits =
         bvh::traverse::Traverse<config, policy, bvh::traverse::device::FIFO>(
             rays, input, tree, queue, scheduler);
     if constexpr (std::same_as<Scheduler, RangeScheduler>) {
       if (!scheduler.unaligned)
         throw std::runtime_error("Expected an unaligned page replacement");
-    } else if (config.max_page_count > 1 && !scheduler.batched) {
-      throw std::runtime_error("Expected multiple page queues in a pass");
+    } else if constexpr (std::same_as<Scheduler, TrackingScheduler>) {
+      if (config.max_page_count > 1 && !scheduler.batched)
+        throw std::runtime_error("Expected multiple page queues in a pass");
     }
     const auto reordered = input.indices.get_host_access(sycl::read_only);
     for (int i = 0; i < 10; ++i)
@@ -197,4 +216,9 @@ int main() {
                                                    .max_page_count = 1 };
   check_trace.operator()<arbitrary_range, Continuation::Stack>(
       bvh::LinearPool<>{}, RangeScheduler{});
+  constexpr bvh::traverse::Config treelet_config{ .page_size =
+                                                      5 * sizeof(bvh::Node),
+                                                  .max_page_count = 2 };
+  check_trace.operator()<treelet_config, Continuation::Stack>(
+      bvh::TreeletPool<>{ 5 }, bvh::traverse::TreeletScheduler{});
 }

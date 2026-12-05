@@ -15,7 +15,7 @@ enum class PackOrder : bool {
   BFS,
 };
 
-template <PackOrder Order, typename HostAlloc>
+template <PackOrder Order, typename HostAlloc = std::allocator<Node>>
 class TreePool {
  public:
   using PackedPool = ContinuousPackedPool<HostAlloc>;

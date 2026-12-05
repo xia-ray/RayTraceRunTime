@@ -11,6 +11,26 @@ class GreedyScheduler {
  public:
   template <SomePool Pool>
   Plan Schedule(const State<Pool>& state) {
+    const auto node_count = state.bvh.NodeCnt();
+    const auto capacity = state.page_capacity;
+    return ScheduleRanges(
+        state,
+        1 + (node_count - 1) / capacity,
+        [&](std::size_t page) {
+          const auto first = static_cast<NodeIdx>(page) * capacity;
+          return PTE{ first, first + std::min(capacity, node_count - first) };
+        },
+        [capacity](NodeIdx node) {
+          return static_cast<std::size_t>(node / capacity);
+        });
+  }
+
+  // Rank ranges from a layout supplied by the caller.
+  template <SomePool Pool, typename Range, typename Locate>
+  static Plan ScheduleRanges(const State<Pool>& state,
+                             std::size_t page_count,
+                             Range page_range,
+                             Locate locate) {
     auto input = state.cand_data;
     auto work = state.cand_stacks;
     auto table = state.page_table;
@@ -24,33 +44,28 @@ class GreedyScheduler {
     };
     const auto slot_count = state.pages.size();
     std::vector<Request> requests;
-    const auto node_count = state.bvh.NodeCnt();
-    const auto capacity = state.page_capacity;
-    const auto page_count = 1 + (node_count - 1) / capacity;
-    const auto page_range = [&](std::size_t page) {
-      const auto first = static_cast<NodeIdx>(page) * capacity;
-      return PTE{ first, first + std::min(capacity, node_count - first) };
-    };
-    for (std::size_t page = 0; page < static_cast<std::size_t>(page_count);
-         ++page)
+    for (std::size_t page = 0; page < page_count; ++page)
       requests.push_back({ page, 0, slot_count });
     for (std::size_t slot = 0; slot < slot_count; ++slot) {
       const auto entry = resident[slot];
-      const auto page = entry.node_st / capacity;
+      if (entry.node_st == entry.node_ed) continue;
+      const auto page = locate(entry.node_st);
       const auto expected = page_range(page);
       if (entry.node_st == expected.node_st
           && entry.node_ed == expected.node_ed)
         requests[page].slot = slot;
     }
 
-    const auto requested_page = [&](std::size_t i) {
-      return candidates[stacks[i].top].node_idx / state.page_capacity;
-    };
     // Count each ray once per requested page, independent of stack order.
     std::vector<std::pair<std::size_t, RayIdx>> requests_by_ray;
+    std::vector<std::size_t> stack_pages;
     requests_by_ray.reserve(stacks.size());
-    for (std::size_t i = 0; i < stacks.size(); ++i)
-      requests_by_ray.emplace_back(requested_page(i), stacks[i].ray_idx);
+    stack_pages.reserve(stacks.size());
+    for (std::size_t i = 0; i < stacks.size(); ++i) {
+      const auto page = locate(candidates[stacks[i].top].node_idx);
+      stack_pages.push_back(page);
+      requests_by_ray.emplace_back(page, stacks[i].ray_idx);
+    }
     std::sort(requests_by_ray.begin(), requests_by_ray.end());
     const auto unique_end =
         std::unique(requests_by_ray.begin(), requests_by_ray.end());
@@ -85,7 +100,7 @@ class GreedyScheduler {
     }
     auto active = plan.active.get_host_access(sycl::write_only);
     for (std::size_t i = 0; i < stacks.size(); ++i)
-      active[i] = selected[requested_page(i)];
+      active[i] = selected[stack_pages[i]];
     return plan;
   }
 };

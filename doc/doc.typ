@@ -149,6 +149,28 @@ nodes together and expose their ranges to a cooperating scheduler. That
 scheduler can choose which ranges to load or combine adjacent treelets
 when they fit in one slot.
 
+`TreeletPool` grows each range from a root or sibling pair, taking child
+pairs from the cut in order of surface area relative to subtree size.
+Pairs that do not fit start later treelets. `TreeletScheduler` uses the
+packed boundaries to count distinct rays requesting each treelet and load
+the busiest ranges, keeping resident ranges on ties. Use a treelet node
+limit no larger than the number of nodes a device slot can hold.
+
+```cpp
+constexpr traverse::Config config{
+  .page_size = 256 * sizeof(Node), .max_page_count = 4
+};
+BVH tree(scene, BinnedSAH<12>, TreeletPool<>{256});
+traverse::TreeletScheduler scheduler;
+auto hits = traverse::Traverse<config, traverse::Continuation::Stack>(
+    rays, scene, tree, queue, scheduler);
+```
+
+This software baseline adapts the treelet idea to consecutive sibling pairs
+and host-scheduled passes. It uses a greedy cut rather than the paper's
+bottom-up cost optimization, and traversal can cross between treelets
+when both are already resident.
+
 == Traverse
 
 A candidate stores a node and a conservative lower bound on the distance
