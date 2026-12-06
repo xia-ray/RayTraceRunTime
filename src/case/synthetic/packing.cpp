@@ -59,10 +59,8 @@ Result Run(std::string_view name,
 
   const auto trace_start = Clock::now();
   const auto hits = bvh::traverse::Traverse<kConfig,
-                                            bvh::traverse::Continuation::Stack,
-                                            bvh::traverse::device::FIFO,
-                                            bvh::traverse::GreedyScheduler>(
-      rays, scene, tree, queue);
+                                            bvh::traverse::Continuation::Stack>(
+      rays, scene, tree, queue, bvh::traverse::GreedyScheduler{});
   const auto trace_end = Clock::now();
   const auto hit_count = std::ranges::count_if(
       hits, [](const auto& hit) { return std::isfinite(hit.distance); });

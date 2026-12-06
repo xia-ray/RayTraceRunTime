@@ -1,6 +1,7 @@
 #pragma once
 
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include <sycl/sycl.hpp>
@@ -12,10 +13,14 @@
 
 namespace rtrt::bvh::traverse::device {
 
-template <SomePolicy Policy, SomePool Pool, trace::SomeLogger Logger>
-void Pass(Context<Pool>& context,
-          std::span<const std::size_t> active,
-          const trace::Procedure<Logger>& outer_proc) {
+template <SomePolicy Policy,
+          bool PerfCounters,
+          SomePool Pool,
+          trace::SomeLogger Logger>
+LookupCounters Pass(Context<Pool>& context,
+                    std::span<const std::size_t> active,
+                    std::span<const ResidentRange> ranges,
+                    const trace::Procedure<Logger>& outer_proc) {
   auto proc = outer_proc.Step("device_pass");
   auto& state = context.state;
   const auto count = active.size();
@@ -31,9 +36,12 @@ void Pass(Context<Pool>& context,
   auto& result = *context.pass_output;
   std::vector<const Node*> pointers;
   for (const auto& page : state.pages) pointers.push_back(page.data());
-  const auto slot_count = pointers.size();
+  const auto range_count = ranges.size();
+  sycl::buffer<ResidentRange> lookup(ranges.begin(), ranges.end());
   sycl::buffer<const Node*> pages(pointers.begin(), pointers.end());
   sycl::buffer<std::size_t> jobs(active.begin(), active.end());
+  std::optional<sycl::buffer<LookupCounters>> counters;
+  if constexpr (PerfCounters) counters.emplace(sycl::range<1>{ 1 });
   auto vertices = context.scene.vertices;
   auto indices = context.scene.indices;
   context.queue
@@ -43,6 +51,7 @@ void Pass(Context<Pool>& context,
         sycl::accessor rays{ context.rays, handler, sycl::read_only };
         sycl::accessor closest{ context.closest, handler, sycl::read_only };
         sycl::accessor page_table{ state.page_table, handler, sycl::read_only };
+        sycl::accessor lookup_acc{ lookup, handler, sycl::read_only };
         sycl::accessor resident{ pages, handler, sycl::read_only };
         sycl::accessor work{ jobs, handler, sycl::read_only };
         sycl::accessor stacks{ state.cand_stacks, handler, sycl::read_only };
@@ -55,7 +64,7 @@ void Pass(Context<Pool>& context,
                                 handler,
                                 sycl::write_only };
         sycl::accessor hits{ result.hits, handler, sycl::write_only };
-        handler.parallel_for(sycl::range<1>{ count }, [=](sycl::id<1> tid) {
+        const auto trace_stack = [=](sycl::id<1> tid, LookupCounters* stats) {
           constexpr auto undecorated = sycl::access::decorated::no;
           const auto stack = stacks[work[tid]];
           const auto input_count =
@@ -72,7 +81,9 @@ void Pass(Context<Pool>& context,
           const bool valid = ValidRay(ray);
           for (std::size_t i = 0; i < input_count; ++i) marks[i] = !valid;
           const PageTableView table{
-            page_table.template get_multi_ptr<undecorated>().get(), slot_count
+            { lookup_acc.template get_multi_ptr<undecorated>().get(),
+              range_count },
+            stats
           };
           NewCands next{
             { scratch, depth },
@@ -91,7 +102,7 @@ void Pass(Context<Pool>& context,
               if (candidate.t_near > hit.distance) continue;
               const auto slot = item->slot;
               const auto node =
-                  resident[slot][candidate.node_idx - table[slot].node_st];
+                  resident[slot][candidate.node_idx - page_table[slot].node_st];
               const auto near = RayAABBIntersect(ray, { node.lb, node.ub });
               if (!sycl::isfinite(near) || near > hit.distance) continue;
               if (node.tri_cnt > 0) {
@@ -106,9 +117,33 @@ void Pass(Context<Pool>& context,
           }
           lengths[tid] = size;
           hits[tid] = hit;
-        });
+        };
+        const sycl::range<1> work_range{ count };
+        if constexpr (PerfCounters) {
+          auto sum = sycl::reduction(
+              *counters,
+              handler,
+              LookupCounters{},
+              [](LookupCounters a, LookupCounters b) {
+                return LookupCounters{ a.hits + b.hits, a.misses + b.misses };
+              },
+              sycl::property::reduction::initialize_to_identity{});
+          handler.parallel_for(
+              work_range, sum, [=](sycl::id<1> tid, auto& total) {
+                LookupCounters local;
+                trace_stack(tid, &local);
+                total.combine(local);
+              });
+        } else {
+          handler.parallel_for(work_range, [=](sycl::id<1> tid) {
+            trace_stack(tid, nullptr);
+          });
+        }
       })
       .wait_and_throw();
+  if constexpr (PerfCounters)
+    return counters->get_host_access(sycl::read_only)[0];
+  return {};
 }
 
 } // namespace rtrt::bvh::traverse::device

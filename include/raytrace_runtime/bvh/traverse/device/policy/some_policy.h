@@ -8,8 +8,19 @@
 namespace rtrt::bvh::traverse::device {
 
 inline std::optional<PageIdx> Find(PageTableView table, NodeIdx node) {
-  for (PageIdx slot = 0; slot < table.size(); ++slot)
-    if (Contains(table[slot], node)) return slot;
+  const auto ranges = table.ranges;
+  std::size_t first = 0;
+  std::size_t last = ranges.size();
+  while (first < last) {
+    const auto mid = first + (last - first) / 2;
+    if (ranges[mid].range.node_ed <= node) first = mid + 1;
+    else last = mid;
+  }
+  if (first < ranges.size() && Contains(ranges[first].range, node)) {
+    if (table.counters) ++table.counters->hits;
+    return ranges[first].slot;
+  }
+  if (table.counters) ++table.counters->misses;
   return {};
 }
 

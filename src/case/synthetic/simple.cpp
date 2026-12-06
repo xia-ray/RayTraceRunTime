@@ -1,4 +1,4 @@
-// Usage: simple <scene.gltf|scene.glb> [output.ppm] (trace logs on stderr)
+// Usage: simple <scene.gltf|scene.glb> [output.ppm] [--perfetto trace.json]
 // Renders static triangle geometry, with an interior camera for Sponza.
 #include <algorithm>
 #include <chrono>
@@ -10,12 +10,15 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #include <sycl/aliases.hpp>
 
 #include "../camera.h"
 #include "../make_scene.h"
+#include "../perfetto_logger.h"
 #include "raytrace_runtime/bvh/traverse/compact.h"
 #include "raytrace_runtime/bvh/traverse/device/policy/fifo.h"
 #include <raytrace_runtime/bvh/construction/algorithm/binned_sah.h>
@@ -24,23 +27,44 @@
 #include <raytrace_runtime/bvh/traverse/traverse.h>
 #include <raytrace_runtime/trace/packet.h>
 
+
 int main(int argc, char** argv) {
   using namespace rtrt;
   using namespace rtrt::cases;
-  if (argc < 2 || argc > 3) {
-    std::cerr << "Usage: simple <scene.gltf|scene.glb> [output.ppm]\n";
-    return 1;
-  }
   try {
+    if (argc < 2)
+      throw std::invalid_argument(
+          "Usage: simple <scene.gltf|scene.glb> [output.ppm] "
+          "[--perfetto trace.json]");
     const auto scene_path = std::filesystem::absolute(argv[1]);
+    std::optional<std::filesystem::path> output_path, trace_path;
+    for (int i = 2; i < argc; ++i) {
+      const std::string_view arg = argv[i];
+      if (arg == "--perfetto") {
+        if (trace_path || i + 1 == argc
+            || std::string_view(argv[i + 1]).starts_with("--"))
+          throw std::invalid_argument("--perfetto expects one trace file");
+        trace_path.emplace(argv[++i]);
+      } else if (arg.starts_with("--") || output_path) {
+        throw std::invalid_argument(std::format("Unexpected argument {}", arg));
+      } else {
+        output_path.emplace(argv[i]);
+      }
+    }
     const auto trace_start = std::chrono::steady_clock::now();
-    auto logger = [trace_start](trace::Packet packet) noexcept {
+    auto geometry = LoadScene(scene_path);
+    std::optional<trace::PerfettoLogger> perfetto;
+    if (trace_path) perfetto.emplace(*trace_path);
+    auto logger = [&](const trace::Packet& packet) noexcept {
+      if (perfetto) {
+        (*perfetto)(packet);
+        return;
+      }
       const auto elapsed = std::chrono::duration<double, std::milli>(
           packet.timestamp - trace_start);
       std::fprintf(
           stderr, "%10.3f ms %s\n", elapsed.count(), packet.message.c_str());
     };
-    auto geometry = LoadScene(scene_path);
     const sycl::context context{ sycl::device{ sycl::default_selector_v } };
     {
       auto scene = MakeScene(geometry);
@@ -85,12 +109,17 @@ int main(int argc, char** argv) {
           bvh::traverse::Traverse<config,
                                   bvh::traverse::Continuation::SplitStack,
                                   bvh::traverse::device::FIFO,
-                                  bvh::traverse::GreedyScheduler>(
-              rays, scene, tree, queue, {}, logger);
+                                  true>(rays,
+                                        scene,
+                                        tree,
+                                        queue,
+                                        bvh::traverse::GreedyScheduler{},
+                                        logger);
       auto end = std::chrono::steady_clock::now();
       std::cout << std::format("Latency: {:%S}\n", end - start);
 
-      const std::filesystem::path output = argc == 3 ? argv[2] : "output.ppm";
+      if (perfetto) perfetto->Finish();
+      const auto output = output_path.value_or("output.ppm");
       std::ofstream image(output, std::ios::binary);
       if (!image) throw std::runtime_error("Cannot open output image");
       image << "P6\n" << width << ' ' << height << "\n255\n";

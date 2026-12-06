@@ -14,6 +14,7 @@ namespace rtrt::bvh::traverse {
 
 struct Dispatch {
   std::vector<PTE> pages;
+  std::vector<device::ResidentRange> resident;
   std::vector<std::size_t> active;
 };
 
@@ -28,10 +29,11 @@ Dispatch PrepareDispatch(State<Pool>& state) {
   const auto old = state.page_table.get_host_access(sycl::read_only);
   Dispatch dispatch{
     { old.begin(), old.end() },
+    {},
     {}
   };
-  std::vector<PTE> resident;
-  for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
+  auto& resident = dispatch.resident;
+  for (PageIdx slot = 0; slot < dispatch.pages.size(); ++slot) {
     if (const auto swap = plan.page_swaps[slot]) {
       if (swap->node_st < 0 || swap->node_ed <= swap->node_st
           || swap->node_ed > state.bvh.NodeCnt()
@@ -41,27 +43,29 @@ Dispatch PrepareDispatch(State<Pool>& state) {
       dispatch.pages[slot] = *swap;
     }
     const auto pte = dispatch.pages[slot];
-    if (pte.node_st != pte.node_ed) resident.push_back(pte);
+    if (pte.node_st != pte.node_ed) resident.push_back({ pte, slot });
   }
-  // Merge overlapping ranges only for validation; device slots stay unchanged.
-  std::ranges::sort(resident, {}, &PTE::node_st);
-  std::size_t merged = 0;
-  for (const auto range : resident) {
-    if (merged && range.node_st <= resident[merged - 1].node_ed)
-      resident[merged - 1].node_ed =
-          std::max(resident[merged - 1].node_ed, range.node_ed);
-    else resident[merged++] = range;
+  std::ranges::sort(resident, {}, [](const auto& entry) {
+    return entry.range.node_st;
+  });
+  // Keep only the uncovered part of each range. The original slot bounds
+  // still determine the offset when reading a node.
+  std::size_t count = 0;
+  for (auto entry : resident) {
+    if (count)
+      entry.range.node_st =
+          std::max(entry.range.node_st, resident[count - 1].range.node_ed);
+    if (entry.range.node_st < entry.range.node_ed) resident[count++] = entry;
   }
-  resident.resize(merged);
+  resident.resize(count);
+  const device::PageTableView lookup{ { resident.data(), resident.size() } };
   const auto active = plan.active.get_host_access(sycl::read_only);
   const auto stacks = state.cand_stacks.get_host_access(sycl::read_only);
   const auto data = state.cand_data.get_host_access(sycl::read_only);
   for (std::size_t i = 0; i < active.size(); ++i) {
     if (!active[i]) continue;
     const auto node = data[stacks[i].top].node_idx;
-    const auto end =
-        std::ranges::upper_bound(resident, node, {}, &PTE::node_st);
-    if (end == resident.begin() || !Contains(*(end - 1), node))
+    if (!device::Find(lookup, node))
       throw std::logic_error(
           "Schedule activated a stack without its top node resident");
     dispatch.active.push_back(i);
@@ -90,6 +94,7 @@ std::size_t LoadPages(State<Pool>& state, const Dispatch& dispatch) {
 template <Config kConfig,
           Continuation Mode = Continuation::Frontier,
           device::SomePolicy Policy = device::FIFO,
+          bool PerfCounters = false,
           typename Scheduler,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
@@ -162,7 +167,8 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
       auto step = pass.Step("load_pages");
       return LoadPages(state, dispatch);
     }();
-    device::Pass<Policy>(context, dispatch.active, pass);
+    const auto counters = device::Pass<Policy, PerfCounters>(
+        context, dispatch.active, dispatch.resident, pass);
     const auto pending = [&] {
       auto step = pass.Step("compact");
       return Compact<Mode>(context, dispatch.active);
@@ -173,6 +179,8 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
              loaded,
              dispatch.active.size(),
              pending);
+    if constexpr (PerfCounters)
+      pass.Log("bvh_hits={} bvh_misses={}", counters.hits, counters.misses);
     if (!pending) break;
   }
   const auto hits = context.closest.get_host_access(sycl::read_only);

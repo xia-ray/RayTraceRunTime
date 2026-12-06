@@ -41,8 +41,8 @@ Result Run(std::string_view name,
            std::span<const Ray> rays,
            sycl::queue& queue) {
   const auto start = Clock::now();
-  const auto hits = Traverse<kConfig, Mode, device::FIFO, GreedyScheduler>(
-      rays, scene, tree, queue);
+  const auto hits =
+      Traverse<kConfig, Mode>(rays, scene, tree, queue, GreedyScheduler{});
   const std::chrono::duration<double, std::milli> elapsed =
       Clock::now() - start;
   const auto count = std::ranges::count_if(

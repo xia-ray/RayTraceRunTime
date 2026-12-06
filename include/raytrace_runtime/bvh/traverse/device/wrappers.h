@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 
 #include <sycl/sycl_span.hpp>
 
@@ -8,7 +9,20 @@
 
 namespace rtrt::bvh::traverse::device {
 
-using PageTableView = sycl::span<const PTE>;
+struct ResidentRange {
+  PTE range;
+  PageIdx slot;
+};
+
+struct LookupCounters {
+  std::uint64_t hits = 0, misses = 0;
+};
+
+struct PageTableView {
+  // Sorted, disjoint ranges that map back to the physical page slots.
+  sycl::span<const ResidentRange> ranges;
+  LookupCounters* counters = nullptr;
+};
 
 struct InputCands {
   sycl::span<const Candidate> candidates_;
