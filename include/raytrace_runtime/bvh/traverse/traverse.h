@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "compact.h"
@@ -11,6 +13,8 @@
 #include "scheduler/some_scheduler.h"
 
 namespace rtrt::bvh::traverse {
+
+using LookupCounters = device::LookupCounters;
 
 struct Dispatch {
   std::vector<PTE> pages;
@@ -91,6 +95,8 @@ std::size_t LoadPages(State<Pool>& state, const Dispatch& dispatch) {
   return loaded;
 }
 
+// With PerfCounters enabled, returns the intersections and lookup totals
+// across all passes. Otherwise, returns just the intersections.
 template <Config kConfig,
           Continuation Mode = Continuation::Frontier,
           device::SomePolicy Policy = device::FIFO,
@@ -99,17 +105,24 @@ template <Config kConfig,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
 requires SomeScheduler<Scheduler, Pool>
-std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
-                                      const Scene& scene,
-                                      const BVH<Pool>& bvh,
-                                      sycl::queue& queue,
-                                      Scheduler&& scheduler = {},
-                                      Logger&& logger = {}) {
+auto Traverse(std::span<const Ray> rays,
+              const Scene& scene,
+              const BVH<Pool>& bvh,
+              sycl::queue& queue,
+              Scheduler&& scheduler = {},
+              Logger&& logger = {}) {
+  LookupCounters total;
+  const auto result = [&total](std::vector<RayIntersection> intersections) {
+    if constexpr (PerfCounters)
+      return std::tuple{ std::move(intersections), total };
+    else return intersections;
+  };
   trace::Procedure procedure{ "bvh.traverse", logger };
-  if (rays.empty()) return {};
+  if (rays.empty()) return result({});
   if (rays.size() > std::numeric_limits<CandIdx>::max())
     throw std::length_error("Too many rays");
-  if (!bvh.NodeCnt()) return std::vector<RayIntersection>(rays.size());
+  if (!bvh.NodeCnt())
+    return result(std::vector<RayIntersection>(rays.size()));
 
   const auto capacity = PageCapacity(kConfig, bvh.NodeCnt());
   const auto page_count = 1 + (bvh.NodeCnt() - 1) / capacity;
@@ -179,12 +192,15 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
              loaded,
              dispatch.active.size(),
              pending);
-    if constexpr (PerfCounters)
+    if constexpr (PerfCounters) {
+      total.hits += counters.hits;
+      total.misses += counters.misses;
       pass.Log("bvh_hits={} bvh_misses={}", counters.hits, counters.misses);
+    }
     if (!pending) break;
   }
   const auto hits = context.closest.get_host_access(sycl::read_only);
-  return { hits.begin(), hits.end() };
+  return result({ hits.begin(), hits.end() });
 }
 
 }  // namespace rtrt::bvh::traverse

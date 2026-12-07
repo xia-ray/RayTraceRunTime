@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -27,6 +28,15 @@ LookupCounters Pass(Context<Pool>& context,
   const auto depth = static_cast<std::size_t>(state.bvh.MaxDepth());
   if (depth > std::numeric_limits<std::size_t>::max() / count)
     throw std::length_error("Traversal stack size overflow");
+
+  // The traversal kernel can exceed the CUDA register budget with the
+  // runtime-selected work-group size.
+  const auto group_size = std::min<std::size_t>(
+      128, context.queue.get_device()
+               .template get_info<sycl::info::device::max_work_group_size>());
+  const auto global_size = (1 + (count - 1) / group_size) * group_size;
+  const sycl::nd_range<1> work_range{ sycl::range<1>{ global_size },
+                                      sycl::range<1>{ group_size } };
 
   context.pass_output.emplace(
       PassOutput{ sycl::buffer<bool>(state.cand_data.get_range()),
@@ -118,7 +128,6 @@ LookupCounters Pass(Context<Pool>& context,
           lengths[tid] = size;
           hits[tid] = hit;
         };
-        const sycl::range<1> work_range{ count };
         if constexpr (PerfCounters) {
           auto sum = sycl::reduction(
               *counters,
@@ -129,14 +138,16 @@ LookupCounters Pass(Context<Pool>& context,
               },
               sycl::property::reduction::initialize_to_identity{});
           handler.parallel_for(
-              work_range, sum, [=](sycl::id<1> tid, auto& total) {
+              work_range, sum, [=](sycl::nd_item<1> item, auto& total) {
+                const auto tid = item.get_global_id();
                 LookupCounters local;
-                trace_stack(tid, &local);
+                if (tid[0] < count) trace_stack(tid, &local);
                 total.combine(local);
               });
         } else {
-          handler.parallel_for(work_range, [=](sycl::id<1> tid) {
-            trace_stack(tid, nullptr);
+          handler.parallel_for(work_range, [=](sycl::nd_item<1> item) {
+            const auto tid = item.get_global_id();
+            if (tid[0] < count) trace_stack(tid, nullptr);
           });
         }
       })

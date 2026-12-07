@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 #include <sycl/aliases.hpp>
 
@@ -105,7 +106,7 @@ int main(int argc, char** argv) {
                                               .max_page_count = 4 };
 
       auto start = std::chrono::steady_clock::now();
-      auto hits =
+      auto hits = std::get<0>(
           bvh::traverse::Traverse<config,
                                   bvh::traverse::Continuation::SplitStack,
                                   bvh::traverse::device::FIFO,
@@ -114,7 +115,7 @@ int main(int argc, char** argv) {
                                         tree,
                                         queue,
                                         bvh::traverse::GreedyScheduler{},
-                                        logger);
+                                        logger));
       auto end = std::chrono::steady_clock::now();
       std::cout << std::format("Latency: {:%S}\n", end - start);
 

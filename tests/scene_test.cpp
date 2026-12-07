@@ -1,7 +1,9 @@
 #include <array>
+#include <iostream>
 #include <stdexcept>
 
 #include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
+#include "raytrace_runtime/bvh/pool/bottom_up_treelet.h"
 #include "raytrace_runtime/bvh/pool/linear.h"
 #include "raytrace_runtime/bvh/pool/tree.h"
 #include "raytrace_runtime/bvh/pool/treelet.h"
@@ -54,6 +56,37 @@ void CheckPacking(Pool pool, const std::array<rtrt::bvh::NodeIdx, 9>& order) {
 namespace {
 
 namespace bvh = rtrt::bvh;
+
+void CheckBottomUpTreeletPacking() {
+  bvh::BottomUpTreeletPool<> pool(4);
+  const auto root = pool.AllocNode(-1);
+  const auto children = pool.AllocChildren(root);
+  const auto grandchildren = pool.AllocChildren(children);
+  const std::array<float, 5> widths{ 12, 10, 1, 9, 9 };
+  for (bvh::NodeIdx i = 0; i < widths.size(); ++i) {
+    auto& node = pool[i];
+    const float start = i == children + 1 ? 11 : 0;
+    node.lb = { start, 0, 0 };
+    node.ub = { start + widths[i], 1, 0 };
+    node.tri_cnt = 1;
+    node.tri_st = i;
+  }
+  pool[root].tri_cnt = -1;
+  pool[root].child_st = children;
+  pool[children].tri_cnt = -1;
+  pool[children].child_st = grandchildren;
+
+  const auto packed = pool.Pack();
+  // Growing the root to three nodes would cut the two large grandchildren.
+  // Leaving the root alone lets all four descendants share one treelet.
+  if (!std::ranges::equal(packed.TreeletBoundaries(), std::array{ 0, 1, 5 }))
+    throw std::runtime_error("Bottom-up packing missed the cheaper root cut");
+  const auto nodes = packed.Range(0, 5);
+  if (packed.RootIdx() != 0 || nodes[0].child_st != 1 ||
+      nodes[1].child_st != 3 || nodes[2].tri_st != 2 ||
+      nodes[3].tri_st != 3 || nodes[4].tri_st != 4)
+    throw std::runtime_error("Bottom-up packing changed BVH connectivity");
+}
 
 struct TrackingScheduler {
   bvh::traverse::GreedyScheduler greedy;
@@ -112,10 +145,11 @@ struct RangeScheduler {
 
 }  // namespace
 
-int main() {
+int main() try {
   using namespace rtrt;
   CheckPacking(bvh::DFSPool<>{}, { 0, 1, 2, 5, 6, 7, 8, 3, 4 });
   CheckPacking(bvh::BFSPool<>{}, { 0, 1, 2, 5, 6, 3, 4, 7, 8 });
+  CheckBottomUpTreeletPacking();
   std::vector<sycl::float3> vertices;
   std::vector<sycl::int3> indices;
   std::vector<Ray> rays;
@@ -221,4 +255,9 @@ int main() {
                                                   .max_page_count = 2 };
   check_trace.operator()<treelet_config, Continuation::Stack>(
       bvh::TreeletPool<>{ 5 }, bvh::traverse::TreeletScheduler{});
+  check_trace.operator()<treelet_config, Continuation::SplitStack>(
+      bvh::BottomUpTreeletPool<>{ 5 }, bvh::traverse::TreeletScheduler{});
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
 }

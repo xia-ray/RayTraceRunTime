@@ -220,8 +220,7 @@ many queues and candidates ran. Candidate count does not measure nodes
 visited: one candidate may traverse a large subtree, and one ray may leave
 multiple candidates after a pass.
 
-
-= Reference Designs
+= Designs
 
 TODO: Implement these:
 - Treelet Accelerated Ray Tracing on GPUs（ASPLOS 2025）

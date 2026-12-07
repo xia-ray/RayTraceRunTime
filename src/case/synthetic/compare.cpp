@@ -19,6 +19,7 @@
 #include "../make_scene.h"
 #include "raytrace_runtime/bvh/construction/algorithm/binned_sah.h"
 #include "raytrace_runtime/bvh/node.h"
+#include "raytrace_runtime/bvh/pool/bottom_up_treelet.h"
 #include "raytrace_runtime/bvh/pool/tree.h"
 #include "raytrace_runtime/bvh/pool/treelet.h"
 #include "raytrace_runtime/bvh/traverse/scheduler/greedy.h"
@@ -63,6 +64,7 @@ struct Measurement {
   std::string_view setup;
   double build_ms;
   double trace_ms;
+  LookupCounters lookups;
   std::size_t hits = 0;
 };
 
@@ -107,14 +109,15 @@ Result Run(std::string_view setup,
            << std::flush;
 
   const auto trace_start = Clock::now();
-  const auto hits =
-      Traverse<kConfig, Mode, Policy>(rays, scene, tree, queue, scheduler);
+  const auto [hits, lookups] = Traverse<kConfig, Mode, Policy, true>(
+      rays, scene, tree, queue, scheduler);
   const auto trace_end = Clock::now();
 
   Result result{
     { kConfig,
      setup, Milliseconds(build_end - build_start).count(),
-     Milliseconds(trace_end - trace_start).count() },
+     Milliseconds(trace_end - trace_start).count(),
+     lookups },
     {}
   };
   result.distances.reserve(hits.size());
@@ -155,17 +158,31 @@ constexpr auto kCases = std::tuple{
       "DFS + Greedy + Stack",
       [](Config) { return bvh::DFSPool<>{}; },
       GreedyScheduler{}),
-  MakeCase<Continuation::SplitStack>(
-      "DFS + Greedy + SplitStack",
-      [](Config) { return bvh::DFSPool<>{}; },
-      GreedyScheduler{}),
+  // MakeCase<Continuation::SplitStack>(
+  //     "DFS + Greedy + SplitStack",
+  //     [](Config) { return bvh::DFSPool<>{}; },
+  //     GreedyScheduler{}),
+  // MakeCase<Continuation::Frontier>(
+  //     "DFS + Greedy + Frontier",
+  //     [](Config) { return bvh::DFSPool<>{}; },
+  //     GreedyScheduler{}),
   MakeCase<Continuation::Stack>(
       "Treelet + TreeletScheduler + Stack",
       [](Config config) { return bvh::TreeletPool<>{ PageCapacity(config) }; },
       TreeletScheduler{}),
-  MakeCase<Continuation::SplitStack>(
-      "Treelet + TreeletScheduler + SplitStack",
-      [](Config config) { return bvh::TreeletPool<>{ PageCapacity(config) }; },
+  // MakeCase<Continuation::SplitStack>(
+  //     "Treelet + TreeletScheduler + SplitStack",
+  //     [](Config config) { return bvh::TreeletPool<>{ PageCapacity(config) };
+  //     }, TreeletScheduler{}),
+  // MakeCase<Continuation::Frontier>(
+  //     "Treelet + TreeletScheduler + Frontier",
+  //     [](Config config) { return bvh::TreeletPool<>{ PageCapacity(config) };
+  //     }, TreeletScheduler{}),
+  MakeCase<Continuation::Stack>(
+      "BottomUpTreelet + TreeletScheduler + Stack",
+      [](Config config) {
+        return bvh::BottomUpTreeletPool<>{ PageCapacity(config) };
+      },
       TreeletScheduler{}),
 };
 constexpr auto kCaseCount = std::tuple_size_v<decltype(kCases)>;
@@ -257,7 +274,7 @@ void PrintCsv(std::string_view scene_name,
               std::size_t ray_count,
               std::span<const Measurement> results) {
   std::cout << "scene,rays,page_size_bytes,max_page_count,setup,build_pack_ms,"
-               "trace_ms,total_ms,hits\n";
+               "trace_ms,total_ms,hits,bvh_hits,bvh_misses\n";
   for (const auto& run : results) {
     WriteCsvField(scene_name);
     std::cout << std::format(",{},{},{},",
@@ -265,11 +282,13 @@ void PrintCsv(std::string_view scene_name,
                              run.config.page_size,
                              run.config.max_page_count);
     WriteCsvField(run.setup);
-    std::cout << std::format(",{:.3f},{:.3f},{:.3f},{}\n",
+    std::cout << std::format(",{:.3f},{:.3f},{:.3f},{},{},{}\n",
                              run.build_ms,
                              run.trace_ms,
                              run.build_ms + run.trace_ms,
-                             run.hits);
+                             run.hits,
+                             run.lookups.hits,
+                             run.lookups.misses);
   }
 }
 
