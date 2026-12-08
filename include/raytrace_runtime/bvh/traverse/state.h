@@ -7,7 +7,6 @@
 #include <sycl/sycl.hpp>
 
 #include "page.h"
-#include "raytrace_runtime/bvh/bvh.h"
 #include "scheduler/plan.h"
 
 namespace rtrt::bvh::traverse {
@@ -30,9 +29,7 @@ struct CandStack {
 /**
  * Intermediate traversal state.
  */
-template <SomePool Pool>
 struct State {
-  const BVH<Pool>& bvh;
   sycl::buffer<Candidate> cand_data;
   sycl::buffer<CandStack> cand_stacks;
   std::vector<Page> pages;

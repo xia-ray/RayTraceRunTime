@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include "context.h"
+#include "performance_counters.h"
 
 namespace rtrt::bvh::traverse {
 
@@ -16,7 +18,8 @@ enum class Continuation : std::uint8_t {
 
 template <Continuation Mode, SomePool Pool>
 std::size_t Compact(Context<Pool>& context,
-                    std::span<const std::size_t> active) {
+                    std::span<const std::size_t> active,
+                    PerfCounter* stats = nullptr) {
   auto& state = context.state;
   auto& output = *context.pass_output;
   std::vector<Candidate> data;
@@ -70,6 +73,17 @@ std::size_t Compact(Context<Pool>& context,
     }
     return stacks.size();
   }();
+  if (stats) {
+    stats->completed_rays = state.ray_count;
+    if (count) {
+      std::vector<bool> pending_rays(state.ray_count);
+      for (const auto& stack : stacks) {
+        if (pending_rays[stack.ray_idx]) continue;
+        pending_rays[stack.ray_idx] = true;
+        --stats->completed_rays;
+      }
+    }
+  }
   if (count) {
     state.cand_data = sycl::buffer<Candidate>(data.begin(), data.end());
     state.cand_stacks = sycl::buffer<CandStack>(stacks.begin(), stacks.end());

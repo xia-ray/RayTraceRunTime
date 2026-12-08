@@ -19,7 +19,7 @@ assigned to it. The host holds the complete tree. The device traces against
 the currently resident pages, then returns enough state for the host to resume
 unfinished work after a page swap.
 
-The design separates three decisions: the partition algorithm determines which
+The design separates three decisions. The partition algorithm determines which
 triangles belong together, the host node pool determines where the resulting
 nodes are placed, and the scheduler decides which page to load next. A shared
 traversal loop handles transfers, executes the device kernel, and merges the
@@ -28,8 +28,8 @@ policies while keeping the intersection and continuation logic the same.
 
 = BVH Construction & Traversal
 
-The spatial subdivision below illustrates the top-down construction idea.
-It is conceptual; the runtime uses a binary BVH.
+The spatial subdivision below illustrates top-down construction. The runtime
+uses a binary BVH.
 
 #canvas({
   import draw: *
@@ -137,9 +137,9 @@ are only needed on the host during packing. Both layouts use the same
 `ContinuousPackedPool` format for traversal.
 
 The runtime configures the capacity of each device slot in bytes and a
-maximum number of resident pages. A limit of `-1` provides enough slots
-to fit the packed tree. These settings bound resident BVH node memory;
-geometry, rays, hits, and scratch space are separate.
+maximum number of resident pages. A slot count of `-1` provides enough slots
+to fit the packed tree. The budget applies to resident BVH nodes. Geometry,
+rays, hits, and scratch space have separate allocations.
 
 *The paging contract is subject to change.* The scheduler can load any
 nonempty contiguous range from the packed node array that fits in a slot.
@@ -166,10 +166,14 @@ auto hits = traverse::Traverse<config, traverse::Continuation::Stack>(
     rays, scene, tree, queue, scheduler);
 ```
 
-This software baseline adapts the treelet idea to consecutive sibling pairs
-and host-scheduled passes. It uses a greedy cut rather than the paper's
-bottom-up cost optimization, and traversal can cross between treelets
-when both are already resident.
+`BottomUpTreeletPool` adapts the treelet assignment of Aila and Karras.
+It scores candidate cuts from the leaves up using the surface area of the
+treelet roots and the cost of the remaining subtrees. It then replays the
+selected cuts to form contiguous treelets. The objective can favor a treelet
+that leaves room unused. This adaptation budgets node storage and treats
+sibling pairs as indivisible. Both treelet packers expose the same boundaries
+to the scheduler, and a device pass can cross into a treelet that is already
+resident.
 
 == Traverse
 
@@ -180,6 +184,10 @@ The scheduler returns an
 optional replacement for each device page slot and an activation flag for
 each stack. The greedy scheduler activates stacks for pages requested by
 the most distinct rays and prefers a resident page when request counts tie.
+The traversal context holds the BVH separately from the mutable state, so
+schedulers take both as inputs. The host builds a sorted lookup table from
+the occupied ranges. The device binary-searches it and uses the original
+slot bounds to address each node.
 
 The FIFO device policy stops at the first missing page. Host compaction
 determines how to preserve the unfinished work:
@@ -197,28 +205,84 @@ concurrent updates to shared hit records.
 
 The host and device meet at each pass boundary:
 
+#figure(
+  image("asset/traverse_pass-print.svg", width: 70%),
+  caption: [Host and device responsibilities across traversal passes.],
+)
+
 ```
 stacks = one root candidate per ray
 while stacks is not empty:
-    swaps, active = scheduler.choose(resident, stacks)
-    apply_page_swaps(resident, swaps)
-    in parallel for each active stack:
-        results[stack] = policy.trace(stack, resident, closest)
+    plan = schedule(resident, stacks)
+    apply_page_swaps(resident, plan.swaps)
+    if state_logging: log_state(stacks, resident, plan)
+    results = trace_active_stacks(plan, resident, closest)
     merge_hits_on_cpu(closest, results)
     stacks = compact(stacks, results, closest)
+    if counter_logging: log_pass_counters()
 ```
 
 === Evaluating the design
 
-The example provides a repeatable camera workload and uses the linear node
-pool and the greedy scheduler. Hierarchical trace scopes
-separate construction, page selection, copying, device traversal, and CPU
-compaction so a layout or scheduler comparison can show where time changed.
+The benchmark runs the same camera rays through each configured case. It
+starts every BVH build with a fresh copy of the triangle indices because
+construction reorders them in place. The current cases compare linear
+packing with greedy scheduling against greedy and bottom-up treelet packing
+with treelet scheduling. All three use stack continuation and share the same
+paging budget.
 
-Pass logs separate pages loaded from pages kept resident and report how
-many queues and candidates ran. Candidate count does not measure nodes
-visited: one candidate may traverse a large subtree, and one ray may leave
-multiple candidates after a pass.
+Each case can enable Perfetto timing, a counter CSV, binary traversal state,
+and console logging independently. Timing scopes cover construction, page
+selection, page loading, device traversal, and host compaction. The scopes
+carry the timestamps needed to calculate pass latency and each stage's share
+of a pass. Per-pass counters describe the work that produced those timings.
+
+- *BVH hit rate* is the fraction of device page lookups that find the node
+  resident.
+- *Active percent* divides the number of scheduled stacks by the number of
+  candidate stacks at the start of the pass.
+- *Ray completion* is the cumulative share of rays with no pending work after
+  compaction. It includes rays that miss and counts each ray once even when
+  split-stack continuation produces several stacks for it.
+
+The same pass can have many lookups from one stack. The notebook
+`analysis/perf_counters.ipynb` overlays the CSVs so lookup rate can be read
+alongside stack counts and ray completion. Each curve in the figure uses
+that case's own pass numbers.
+
+#figure(
+  image("asset/perf_counters.png", width: 100%),
+  caption: [Per-pass counter plots from the benchmark cases.],
+)
+
+=== Reconstructing a pass
+
+The state logger captures the scheduler's plan and the resident page table
+after page loads, immediately before GPU traversal. The log index records
+the scene path and locates the binary files for the packed BVH, input rays,
+pass records, and final intersections. The BVH and rays are stored once per
+case. Each pass records the resident ranges, page swaps, activation flags,
+candidates, and stacks in fixed-width little-endian fields. The viewer can
+seek to a selected pass using the counts in each record's header.
+
+The PyVista viewer overlays BVH bounds and a sample of the selected pass's
+active rays on the glTF scene. It keeps the camera in place while the pass
+slider changes the highlighted nodes and rays. A displayed ray ends at its
+final recorded hit position if it hits the scene. That endpoint shows the
+result of the whole traversal.
+
+Run `benchmark scene.gltf benchmark-results` and pass the generated
+`.traverse.json` index to the viewer script.
+
+```sh
+python analysis/render_traverse.py path/to/run.traverse.json
+```
+
+#figure(
+  image("asset/visualize.png", width: 100%),
+  caption: [The pass viewer shows resident BVH nodes in orange and sampled
+    active rays in green.],
+)
 
 = Designs
 

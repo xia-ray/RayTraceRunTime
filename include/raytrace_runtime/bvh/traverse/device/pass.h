@@ -14,26 +14,26 @@
 
 namespace rtrt::bvh::traverse::device {
 
-template <SomePolicy Policy,
-          bool PerfCounters,
-          SomePool Pool,
-          trace::SomeLogger Logger>
-LookupCounters Pass(Context<Pool>& context,
-                    std::span<const std::size_t> active,
-                    std::span<const ResidentRange> ranges,
-                    const trace::Procedure<Logger>& outer_proc) {
+template <SomePolicy Policy, SomePool Pool, trace::SomeLogger Logger>
+void Pass(Context<Pool>& context,
+          std::span<const std::size_t> active,
+          std::span<const ResidentRange> ranges,
+          PerfCounter& stats,
+          const trace::Procedure<Logger>& outer_proc) {
   auto proc = outer_proc.Step("device_pass");
+  constexpr bool PerfCounters = trace::EnablePerfCnt<Logger>;
   auto& state = context.state;
   const auto count = active.size();
-  const auto depth = static_cast<std::size_t>(state.bvh.MaxDepth());
+  const auto depth = static_cast<std::size_t>(context.bvh.MaxDepth());
   if (depth > std::numeric_limits<std::size_t>::max() / count)
     throw std::length_error("Traversal stack size overflow");
 
   // The traversal kernel can exceed the CUDA register budget with the
   // runtime-selected work-group size.
   const auto group_size = std::min<std::size_t>(
-      128, context.queue.get_device()
-               .template get_info<sycl::info::device::max_work_group_size>());
+      128,
+      context.queue.get_device()
+          .template get_info<sycl::info::device::max_work_group_size>());
   const auto global_size = (1 + (count - 1) / group_size) * group_size;
   const sycl::nd_range<1> work_range{ sycl::range<1>{ global_size },
                                       sycl::range<1>{ group_size } };
@@ -74,7 +74,7 @@ LookupCounters Pass(Context<Pool>& context,
                                 handler,
                                 sycl::write_only };
         sycl::accessor hits{ result.hits, handler, sycl::write_only };
-        const auto trace_stack = [=](sycl::id<1> tid, LookupCounters* stats) {
+        const auto trace_stack = [=](sycl::id<1> tid, LookupCounters* lookups) {
           constexpr auto undecorated = sycl::access::decorated::no;
           const auto stack = stacks[work[tid]];
           const auto input_count =
@@ -92,8 +92,8 @@ LookupCounters Pass(Context<Pool>& context,
           for (std::size_t i = 0; i < input_count; ++i) marks[i] = !valid;
           const PageTableView table{
             { lookup_acc.template get_multi_ptr<undecorated>().get(),
-              range_count },
-            stats
+             range_count },
+            lookups
           };
           NewCands next{
             { scratch, depth },
@@ -152,9 +152,11 @@ LookupCounters Pass(Context<Pool>& context,
         }
       })
       .wait_and_throw();
-  if constexpr (PerfCounters)
-    return counters->get_host_access(sycl::read_only)[0];
-  return {};
+  if constexpr (PerfCounters) {
+    const auto lookups = counters->get_host_access(sycl::read_only)[0];
+    stats.hits = lookups.hits;
+    stats.misses = lookups.misses;
+  }
 }
 
 } // namespace rtrt::bvh::traverse::device

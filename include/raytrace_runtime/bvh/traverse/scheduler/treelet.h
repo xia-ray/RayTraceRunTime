@@ -13,8 +13,8 @@ class TreeletScheduler {
   requires requires(const typename Pool::PackedPool& packed) {
     { packed.TreeletBoundaries() } -> std::same_as<std::span<const NodeIdx>>;
   }
-  Plan Schedule(const State<Pool>& state) {
-    const auto boundaries = state.bvh.Packed().TreeletBoundaries();
+  Plan Schedule(const State& state, const BVH<Pool>& bvh) {
+    const auto boundaries = bvh.Packed().TreeletBoundaries();
     for (std::size_t i = 1; i < boundaries.size(); ++i)
       if (boundaries[i] - boundaries[i - 1] > state.page_capacity)
         throw std::invalid_argument("Treelet exceeds device slot capacity");

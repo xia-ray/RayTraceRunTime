@@ -1,18 +1,17 @@
 #pragma once
 
 #include <concepts>
-#include <cstdint>
+#include <string>
 
 #include "raytrace_runtime/bvh/construction/partition.h"
-#include "raytrace_runtime/scene.h"
 
 namespace rtrt::bvh {
 
 template <typename T>
-concept SomePartitionAlg = requires(T algoritm,
+concept SomePartitionAlg = requires(T algorithm,
                                     std::span<const sycl::float3> vertices,
                                     std::span<sycl::int3> triangles) {
-  { algoritm(vertices, triangles) } -> std::same_as<Partition>;
+  { algorithm(vertices, triangles) } -> std::same_as<Partition>;
 };
 
 } // namespace rtrt::bvh

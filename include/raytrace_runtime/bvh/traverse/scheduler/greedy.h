@@ -10,8 +10,8 @@ namespace rtrt::bvh::traverse {
 class GreedyScheduler {
  public:
   template <SomePool Pool>
-  Plan Schedule(const State<Pool>& state) {
-    const auto node_count = state.bvh.NodeCnt();
+  Plan Schedule(const State& state, const BVH<Pool>& bvh) {
+    const auto node_count = bvh.NodeCnt();
     const auto capacity = state.page_capacity;
     return ScheduleRanges(
         state,
@@ -26,8 +26,8 @@ class GreedyScheduler {
   }
 
   // Rank ranges from a layout supplied by the caller.
-  template <SomePool Pool, typename Range, typename Locate>
-  static Plan ScheduleRanges(const State<Pool>& state,
+  template <typename Range, typename Locate>
+  static Plan ScheduleRanges(const State& state,
                              std::size_t page_count,
                              Range page_range,
                              Locate locate) {

@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <tuple>
-#include <utility>
 #include <vector>
 
 #include "compact.h"
@@ -14,16 +12,13 @@
 
 namespace rtrt::bvh::traverse {
 
-using LookupCounters = device::LookupCounters;
-
 struct Dispatch {
   std::vector<PTE> pages;
   std::vector<device::ResidentRange> resident;
   std::vector<std::size_t> active;
 };
 
-template <SomePool Pool>
-Dispatch PrepareDispatch(State<Pool>& state) {
+inline Dispatch PrepareDispatch(State& state, NodeIdx node_count) {
   auto& plan = *state.plan;
   if (plan.page_swaps.size() != state.pages.size()
       || plan.active.size() != state.cand_stacks.size())
@@ -40,7 +35,7 @@ Dispatch PrepareDispatch(State<Pool>& state) {
   for (PageIdx slot = 0; slot < dispatch.pages.size(); ++slot) {
     if (const auto swap = plan.page_swaps[slot]) {
       if (swap->node_st < 0 || swap->node_ed <= swap->node_st
-          || swap->node_ed > state.bvh.NodeCnt()
+          || swap->node_ed > node_count
           || swap->node_ed - swap->node_st > state.page_capacity)
         throw std::logic_error(
             "Scheduled range is outside the packed pool or slot capacity");
@@ -49,9 +44,8 @@ Dispatch PrepareDispatch(State<Pool>& state) {
     const auto pte = dispatch.pages[slot];
     if (pte.node_st != pte.node_ed) resident.push_back({ pte, slot });
   }
-  std::ranges::sort(resident, {}, [](const auto& entry) {
-    return entry.range.node_st;
-  });
+  std::ranges::sort(
+      resident, {}, [](const auto& entry) { return entry.range.node_st; });
   // Keep only the uncovered part of each range. The original slot bounds
   // still determine the offset when reading a node.
   std::size_t count = 0;
@@ -62,7 +56,9 @@ Dispatch PrepareDispatch(State<Pool>& state) {
     if (entry.range.node_st < entry.range.node_ed) resident[count++] = entry;
   }
   resident.resize(count);
-  const device::PageTableView lookup{ { resident.data(), resident.size() } };
+  const device::PageTableView lookup{
+    { resident.data(), resident.size() }
+  };
   const auto active = plan.active.get_host_access(sycl::read_only);
   const auto stacks = state.cand_stacks.get_host_access(sycl::read_only);
   const auto data = state.cand_data.get_host_access(sycl::read_only);
@@ -80,49 +76,37 @@ Dispatch PrepareDispatch(State<Pool>& state) {
 }
 
 template <SomePool Pool>
-std::size_t LoadPages(State<Pool>& state, const Dispatch& dispatch) {
+void LoadPages(Context<Pool>& context, const Dispatch& dispatch) {
+  auto& state = context.state;
   auto table = state.page_table.get_host_access(sycl::read_write);
-  std::size_t loaded = 0;
   for (std::size_t slot = 0; slot < dispatch.pages.size(); ++slot) {
     const auto page = dispatch.pages[slot];
     if (page.node_st == table[slot].node_st
         && page.node_ed == table[slot].node_ed)
       continue;
-    state.pages[slot].Load(state.bvh.NodeRange(page.node_st, page.node_ed));
+    state.pages[slot].Load(context.bvh.NodeRange(page.node_st, page.node_ed));
     table[slot] = page;
-    ++loaded;
   }
-  return loaded;
 }
 
-// With PerfCounters enabled, returns the intersections and lookup totals
-// across all passes. Otherwise, returns just the intersections.
 template <Config kConfig,
           Continuation Mode = Continuation::Frontier,
-          device::SomePolicy Policy = device::FIFO,
-          bool PerfCounters = false,
+          device::SomePolicy Policy = device::FIFOPolicy,
           typename Scheduler,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
 requires SomeScheduler<Scheduler, Pool>
-auto Traverse(std::span<const Ray> rays,
-              const Scene& scene,
-              const BVH<Pool>& bvh,
-              sycl::queue& queue,
-              Scheduler&& scheduler = {},
-              Logger&& logger = {}) {
-  LookupCounters total;
-  const auto result = [&total](std::vector<RayIntersection> intersections) {
-    if constexpr (PerfCounters)
-      return std::tuple{ std::move(intersections), total };
-    else return intersections;
-  };
+std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
+                                      const Scene& scene,
+                                      const BVH<Pool>& bvh,
+                                      sycl::queue& queue,
+                                      Scheduler&& scheduler = {},
+                                      Logger&& logger = {}) {
   trace::Procedure procedure{ "bvh.traverse", logger };
-  if (rays.empty()) return result({});
+  if (rays.empty()) return {};
   if (rays.size() > std::numeric_limits<CandIdx>::max())
     throw std::length_error("Too many rays");
-  if (!bvh.NodeCnt())
-    return result(std::vector<RayIntersection>(rays.size()));
+  if (!bvh.NodeCnt()) return std::vector<RayIntersection>(rays.size());
 
   const auto capacity = PageCapacity(kConfig, bvh.NodeCnt());
   const auto page_count = 1 + (bvh.NodeCnt() - 1) / capacity;
@@ -131,10 +115,10 @@ auto Traverse(std::span<const Ray> rays,
                               std::min(bvh.NodeCnt(), kConfig.max_page_count);
   Context<Pool> context{
     .scene = scene,
+    .bvh = bvh,
     .rays = sycl::buffer<Ray>(rays.begin(), rays.end()),
     .closest = sycl::buffer<RayIntersection>(sycl::range<1>{ rays.size() }),
     .state = {
-      .bvh = bvh,
       .cand_data = sycl::buffer<Candidate>(sycl::range<1>{ rays.size() }),
       .cand_stacks = sycl::buffer<CandStack>(sycl::range<1>{ rays.size() }),
       .pages = {},
@@ -171,36 +155,37 @@ auto Traverse(std::span<const Ray> rays,
                 slot_count);
   while (true) {
     auto pass = procedure.Step("pass");
+    constexpr bool collect_counters = trace::EnablePerfCnt<Logger>;
+    PerfCounter stats;
     const auto dispatch = [&] {
       auto step = pass.Step("schedule");
-      state.plan.emplace(scheduler.Schedule(state));
-      return PrepareDispatch(state);
+      state.plan.emplace(scheduler.Schedule(state, context.bvh));
+      return PrepareDispatch(state, context.bvh.NodeCnt());
     }();
-    const auto loaded = [&] {
+    {
       auto step = pass.Step("load_pages");
-      return LoadPages(state, dispatch);
-    }();
-    const auto counters = device::Pass<Policy, PerfCounters>(
-        context, dispatch.active, dispatch.resident, pass);
+      LoadPages(context, dispatch);
+    }
+    // The packet describes exactly the work and residency of this dispatch.
+    pass.LogTraverse(state);
+    if constexpr (collect_counters) {
+      stats.candidate_stacks = state.cand_stacks.size();
+      stats.active_stacks = dispatch.active.size();
+      stats.total_rays = state.ray_count;
+    }
+    device::Pass<Policy>(context, dispatch.active, dispatch.resident, stats, pass);
     const auto pending = [&] {
       auto step = pass.Step("compact");
-      return Compact<Mode>(context, dispatch.active);
+      return Compact<Mode>(context, dispatch.active,
+                           collect_counters ? &stats : nullptr);
     }();
     context.pass_output.reset();
     state.plan.reset();
-    pass.Log("loaded={} active={} pending={}",
-             loaded,
-             dispatch.active.size(),
-             pending);
-    if constexpr (PerfCounters) {
-      total.hits += counters.hits;
-      total.misses += counters.misses;
-      pass.Log("bvh_hits={} bvh_misses={}", counters.hits, counters.misses);
-    }
+    if constexpr (collect_counters) pass.LogPerfCounters(stats);
     if (!pending) break;
   }
   const auto hits = context.closest.get_host_access(sycl::read_only);
-  return result({ hits.begin(), hits.end() });
+  return { hits.begin(), hits.end() };
 }
 
 }  // namespace rtrt::bvh::traverse

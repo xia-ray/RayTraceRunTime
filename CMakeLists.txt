@@ -25,25 +25,11 @@ endif()
 # experiment cases
 add_executable(simple src/case/synthetic/simple.cpp)
 target_link_libraries(simple PRIVATE raytrace_runtime fastgltf::fastgltf)
-add_executable(packing src/case/synthetic/packing.cpp)
-target_link_libraries(packing PRIVATE raytrace_runtime fastgltf::fastgltf)
-add_executable(continuation src/case/synthetic/continuation.cpp)
-target_link_libraries(continuation PRIVATE raytrace_runtime fastgltf::fastgltf)
-add_executable(compare src/case/synthetic/compare.cpp)
-target_link_libraries(compare PRIVATE raytrace_runtime fastgltf::fastgltf)
+add_executable(benchmark src/case/synthetic/benchmark.cpp)
+target_link_libraries(benchmark PRIVATE raytrace_runtime fastgltf::fastgltf)
 # fastgltf's accessor helpers instantiate half-float conversions. On Windows,
 # IntelLLVM needs compiler-rt for those conversions even for float32 assets.
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     target_link_options(simple PRIVATE --rtlib=compiler-rt)
-    target_link_options(packing PRIVATE --rtlib=compiler-rt)
-    target_link_options(continuation PRIVATE --rtlib=compiler-rt)
-    target_link_options(compare PRIVATE --rtlib=compiler-rt)
-endif()
-
-# tests
-include(CTest)
-if(BUILD_TESTING)
-    add_executable(scene_test tests/scene_test.cpp)
-    target_link_libraries(scene_test PRIVATE raytrace_runtime)
-    add_test(NAME scene COMMAND scene_test)
+    target_link_options(benchmark PRIVATE --rtlib=compiler-rt)
 endif()

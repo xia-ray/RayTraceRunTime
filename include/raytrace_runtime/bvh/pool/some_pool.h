@@ -5,7 +5,7 @@
 #include <span>
 #include <utility>
 
-#include <raytrace_runtime/bvh/node.h>
+#include "raytrace_runtime/bvh/node.h"
 
 namespace rtrt::bvh {
 

@@ -5,9 +5,9 @@
 namespace rtrt::bvh::traverse::device {
 
 // Visit the next stack entry only if its page is resident.
-class FIFO {
+class FIFOPolicy {
  public:
-  FIFO(InputCands input, NewCands added, PageTableView pages) :
+  FIFOPolicy(InputCands input, NewCands added, PageTableView pages) :
       input_(input),
       added_(added),
       pages_(pages),
@@ -33,6 +33,6 @@ class FIFO {
   CandIdx remaining_;
 };
 
-static_assert(SomePolicy<FIFO>);
+static_assert(SomePolicy<FIFOPolicy>);
 
 } // namespace rtrt::bvh::traverse::device

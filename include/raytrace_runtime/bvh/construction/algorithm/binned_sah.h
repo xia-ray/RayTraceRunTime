@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "raytrace_runtime/bvh/construction/partition.h"
-#include "raytrace_runtime/scene.h"
 
 namespace rtrt::bvh {
 
@@ -79,4 +78,5 @@ Partition BinnedSAH(std::span<const sycl::float3> vertices,
     extend(it < mid ? result.l_aabb : result.r_aabb, bounds(*it));
   return result;
 }
+
 } // namespace rtrt::bvh

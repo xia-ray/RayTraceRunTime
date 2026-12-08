@@ -1,6 +1,6 @@
 # RayTraceRuntime
 
-This is an experimental ray tracing library that focuses on scene memory optimizations.
+This is an experimental ray tracing library that focuses on bvh memory optimizations as well as traverse algorithms.
 
 ## Tech Stack
 

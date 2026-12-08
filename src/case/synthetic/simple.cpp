@@ -13,25 +13,27 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 
 #include <sycl/aliases.hpp>
 
 #include "../camera.h"
+#include "../logger.h"
 #include "../make_scene.h"
-#include "../perfetto_logger.h"
-#include "raytrace_runtime/bvh/traverse/compact.h"
-#include "raytrace_runtime/bvh/traverse/device/policy/fifo.h"
-#include <raytrace_runtime/bvh/construction/algorithm/binned_sah.h>
-#include <raytrace_runtime/bvh/pool/tree.h>
-#include <raytrace_runtime/bvh/traverse/scheduler/greedy.h>
-#include <raytrace_runtime/bvh/traverse/traverse.h>
-#include <raytrace_runtime/trace/packet.h>
-
+#include "raytrace_runtime/raytrace_runtime.h"
 
 int main(int argc, char** argv) {
-  using namespace rtrt;
-  using namespace rtrt::cases;
+  using rtrt::BinnedSAH;
+  using rtrt::BVH;
+  using rtrt::Camera;
+  using rtrt::Config;
+  using rtrt::Continuation;
+  using rtrt::DFSPool;
+  using rtrt::FIFOPolicy;
+  using rtrt::GreedyScheduler;
+  using rtrt::Traverse;
+  using rtrt::cases::LoadScene;
+  using rtrt::cases::MakeScene;
+  using rtrt::trace::Packet;
   try {
     if (argc < 2)
       throw std::invalid_argument(
@@ -54,22 +56,30 @@ int main(int argc, char** argv) {
     }
     const auto trace_start = std::chrono::steady_clock::now();
     auto geometry = LoadScene(scene_path);
-    std::optional<trace::PerfettoLogger> perfetto;
-    if (trace_path) perfetto.emplace(*trace_path);
-    auto logger = [&](const trace::Packet& packet) noexcept {
+    using TraceLogger = Logger<true>;
+    std::optional<TraceLogger> perfetto;
+    if (trace_path)
+      perfetto.emplace(TraceLogger::OutputPaths{ .perfetto = *trace_path },
+                       scene_path.parent_path());
+    auto logger = [&](const auto& packet) noexcept {
       if (perfetto) {
         (*perfetto)(packet);
         return;
       }
-      const auto elapsed = std::chrono::duration<double, std::milli>(
-          packet.timestamp - trace_start);
-      std::fprintf(
-          stderr, "%10.3f ms %s\n", elapsed.count(), packet.message.c_str());
+      try {
+        const Packet& text = packet;
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            text.timestamp - trace_start);
+        std::fprintf(
+            stderr, "%10.3f ms %s\n", elapsed.count(), text.message.c_str());
+      } catch (...) {
+        std::fputs("Could not format trace packet\n", stderr);
+      }
     };
     const sycl::context context{ sycl::device{ sycl::default_selector_v } };
     {
       auto scene = MakeScene(geometry);
-      bvh::BVH tree(scene, bvh::BinnedSAH<12>, bvh::DFSPool<>{}, logger);
+      BVH tree(scene, BinnedSAH<12>, DFSPool<>{}, logger);
       constexpr size_t width = 1024, height = 1024;
       const Camera camera = [&] {
         // Positions are in world coordinates after Sponza's glTF node scale.
@@ -102,20 +112,11 @@ int main(int argc, char** argv) {
       }();
       const auto rays = camera.GenerateRays(width, height);
       sycl::queue queue(context, context.get_devices().front());
-      constexpr bvh::traverse::Config config{ .page_size = 1024 * 1024,
-                                              .max_page_count = 4 };
+      constexpr Config config{ .page_size = 1024 * 1024, .max_page_count = 4 };
 
       auto start = std::chrono::steady_clock::now();
-      auto hits = std::get<0>(
-          bvh::traverse::Traverse<config,
-                                  bvh::traverse::Continuation::SplitStack,
-                                  bvh::traverse::device::FIFO,
-                                  true>(rays,
-                                        scene,
-                                        tree,
-                                        queue,
-                                        bvh::traverse::GreedyScheduler{},
-                                        logger));
+      auto hits = Traverse<config, Continuation::SplitStack, FIFOPolicy>(
+          rays, scene, tree, queue, GreedyScheduler{}, logger);
       auto end = std::chrono::steady_clock::now();
       std::cout << std::format("Latency: {:%S}\n", end - start);
 
