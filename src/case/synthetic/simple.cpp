@@ -16,9 +16,9 @@
 
 #include <sycl/aliases.hpp>
 
-#include "../camera.h"
-#include "../logger.h"
-#include "../make_scene.h"
+#include "case/camera.h"
+#include "case/logger.h"
+#include "case/make_scene.h"
 #include "raytrace_runtime/raytrace_runtime.h"
 
 int main(int argc, char** argv) {

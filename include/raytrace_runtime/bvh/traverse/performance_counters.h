@@ -10,6 +10,8 @@ struct PerfCounter {
   // after compaction and counts each ray once, including rays that miss.
   std::uint64_t candidate_stacks = 0, active_stacks = 0;
   std::uint64_t total_rays = 0, completed_rays = 0;
+  double elapsed_ms = 0, pass_ms = 0;
+  double schedule_ms = 0, load_pages_ms = 0, device_pass_ms = 0, compact_ms = 0;
 
   double HitRate() const {
     const auto lookups = static_cast<double>(hits) + misses;

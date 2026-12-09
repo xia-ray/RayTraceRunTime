@@ -14,8 +14,8 @@
 
 #include <sycl/sycl.hpp>
 
-#include "../logger.h"
-#include "../make_scene.h"
+#include "case/logger.h"
+#include "case/make_scene.h"
 #include "scene_camera.h"
 #include <raytrace_runtime/bvh/construction/algorithm/some_alg.h>
 #include <raytrace_runtime/bvh/traverse/device/policy/some_policy.h>
@@ -70,7 +70,7 @@ constexpr rtrt::Config kConfig{ .page_size = kPageSize,
                                 .max_page_count = kMemCap / kPageSize };
 constexpr LoggerConfig kLoggerConfig{
   .perfetto_trace = false,
-  .perf_counters = false,
+  .perf_counters = true,
   .traverse = false,
   .clog = false,
 };

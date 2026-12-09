@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <vector>
 
@@ -102,6 +103,16 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                                       sycl::queue& queue,
                                       Scheduler&& scheduler = {},
                                       Logger&& logger = {}) {
+  constexpr bool collect_counters = trace::EnablePerfCnt<Logger>;
+  using Clock = std::chrono::steady_clock;
+  const auto now = [] {
+    if constexpr (collect_counters) return Clock::now();
+    else return Clock::time_point{};
+  };
+  const auto milliseconds = [](Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+  };
+  const auto traversal_start = now();
   trace::Procedure procedure{ "bvh.traverse", logger };
   if (rays.empty()) return {};
   if (rays.size() > std::numeric_limits<CandIdx>::max())
@@ -154,18 +165,21 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
                 capacity,
                 slot_count);
   while (true) {
+    const auto pass_start = now();
     auto pass = procedure.Step("pass");
-    constexpr bool collect_counters = trace::EnablePerfCnt<Logger>;
     PerfCounter stats;
+    const auto schedule_start = now();
     const auto dispatch = [&] {
       auto step = pass.Step("schedule");
       state.plan.emplace(scheduler.Schedule(state, context.bvh));
       return PrepareDispatch(state, context.bvh.NodeCnt());
     }();
+    const auto scheduled = now();
     {
       auto step = pass.Step("load_pages");
       LoadPages(context, dispatch);
     }
+    const auto pages_loaded = now();
     // The packet describes exactly the work and residency of this dispatch.
     pass.LogTraverse(state);
     if constexpr (collect_counters) {
@@ -173,15 +187,27 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
       stats.active_stacks = dispatch.active.size();
       stats.total_rays = state.ray_count;
     }
+    const auto device_start = now();
     device::Pass<Policy>(context, dispatch.active, dispatch.resident, stats, pass);
+    const auto traced = now();
     const auto pending = [&] {
       auto step = pass.Step("compact");
       return Compact<Mode>(context, dispatch.active,
                            collect_counters ? &stats : nullptr);
     }();
+    const auto compacted = now();
     context.pass_output.reset();
     state.plan.reset();
-    if constexpr (collect_counters) pass.LogPerfCounters(stats);
+    if constexpr (collect_counters) {
+      const auto pass_end = now();
+      stats.elapsed_ms = milliseconds(pass_end - traversal_start);
+      stats.pass_ms = milliseconds(pass_end - pass_start);
+      stats.schedule_ms = milliseconds(scheduled - schedule_start);
+      stats.load_pages_ms = milliseconds(pages_loaded - scheduled);
+      stats.device_pass_ms = milliseconds(traced - device_start);
+      stats.compact_ms = milliseconds(compacted - traced);
+      pass.LogPerfCounters(stats);
+    }
     if (!pending) break;
   }
   const auto hits = context.closest.get_host_access(sycl::read_only);

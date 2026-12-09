@@ -2,7 +2,7 @@
 
 #include <filesystem>
 
-#include "../camera.h"
+#include "case/camera.h"
 #include "raytrace_runtime/bvh/construction/aabb.h"
 #include "raytrace_runtime/scene.h"
 

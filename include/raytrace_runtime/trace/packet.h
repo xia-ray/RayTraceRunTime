@@ -44,7 +44,9 @@ struct PerfCntPacket {
     return Packet{
       std::format("[perf counter] hits={} misses={} hit_rate={:.6f} "
                   "candidate_stacks={} active_stacks={} active_percent={:.3f} "
-                  "completed_rays={} total_rays={} complete_percent={:.3f}",
+                  "completed_rays={} total_rays={} complete_percent={:.3f} "
+                  "elapsed_ms={:.3f} pass_ms={:.3f} schedule_ms={:.3f} "
+                  "load_pages_ms={:.3f} device_pass_ms={:.3f} compact_ms={:.3f}",
                   perf_cnt.hits,
                   perf_cnt.misses,
                   perf_cnt.HitRate(),
@@ -53,7 +55,13 @@ struct PerfCntPacket {
                   perf_cnt.ActivePercent(),
                   perf_cnt.completed_rays,
                   perf_cnt.total_rays,
-                  perf_cnt.CompletePercent()),
+                  perf_cnt.CompletePercent(),
+                  perf_cnt.elapsed_ms,
+                  perf_cnt.pass_ms,
+                  perf_cnt.schedule_ms,
+                  perf_cnt.load_pages_ms,
+                  perf_cnt.device_pass_ms,
+                  perf_cnt.compact_ms),
       timestamp
     };
   }

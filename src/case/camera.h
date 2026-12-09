@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
@@ -31,6 +32,13 @@ class Camera {
 
   // Generate one normalized ray per pixel, in top-to-bottom image order.
   std::vector<Ray> GenerateRays(std::size_t width, std::size_t height) const {
+    return GenerateRays(width, height, [] { return std::array{ 0.5f, 0.5f }; });
+  }
+
+  template <typename SamplePixel>
+  std::vector<Ray> GenerateRays(std::size_t width,
+                                std::size_t height,
+                                SamplePixel sample_pixel) const {
     if (!width || !height)
       throw std::invalid_argument("Camera image dimensions must be nonzero");
     std::vector<Ray> rays;
@@ -40,9 +48,10 @@ class Camera {
     const float half_width =
         half_height_ * (static_cast<float>(width) / height);
     for (std::size_t y = 0; y < height; ++y) {
-      const float v = (1.0f - 2.0f * (y + 0.5f) / height) * half_height_;
       for (std::size_t x = 0; x < width; ++x) {
-        const float u = (2.0f * (x + 0.5f) / width - 1.0f) * half_width;
+        const auto [dx, dy] = sample_pixel();
+        const float u = (2.0f * (x + dx) / width - 1.0f) * half_width;
+        const float v = (1.0f - 2.0f * (y + dy) / height) * half_height_;
         rays.push_back(
             { eye_, sycl::normalize(forward_ + u * right_ + v * up_) });
       }

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
@@ -55,9 +56,11 @@ class Logger {
     if constexpr (PerfCounters) {
       counters_.open(paths.counters);
       counters_.imbue(std::locale::classic());
+      counters_ << std::setprecision(12);
       counters_ << "pass,bvh_hits,bvh_misses,bvh_hit_rate,candidate_stacks,"
                    "active_stacks,active_percent,completed_rays,total_rays,"
-                   "complete_percent\n";
+                   "complete_percent,elapsed_ms,pass_ms,schedule_ms,"
+                   "load_pages_ms,device_pass_ms,compact_ms\n";
       if (!counters_)
         throw std::ios_base::failure("Cannot open performance counter CSV");
     }
@@ -114,7 +117,10 @@ class Logger {
                   << stats.HitRate() << ',' << stats.candidate_stacks << ','
                   << stats.active_stacks << ',' << stats.ActivePercent() << ','
                   << stats.completed_rays << ',' << stats.total_rays << ','
-                  << stats.CompletePercent() << '\n';
+                  << stats.CompletePercent() << ',' << stats.elapsed_ms << ','
+                  << stats.pass_ms << ',' << stats.schedule_ms << ','
+                  << stats.load_pages_ms << ',' << stats.device_pass_ms << ','
+                  << stats.compact_ms << '\n';
         csv_failed_ = !counters_;
       } catch (...) { csv_failed_ = true; }
     }
