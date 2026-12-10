@@ -40,7 +40,7 @@ void Pass(Context<Pool>& context,
 
   context.pass_output.emplace(
       PassOutput{ sycl::buffer<bool>(state.cand_data.get_range()),
-                  sycl::buffer<Candidate, 2>(sycl::range<2>{ count, depth }),
+                  sycl::buffer<CandSlot, 2>(sycl::range<2>{ count, depth }),
                   sycl::buffer<CandIdx>(sycl::range<1>{ count }),
                   sycl::buffer<RayIntersection>(sycl::range<1>{ count }) });
   auto& result = *context.pass_output;
@@ -70,7 +70,7 @@ void Pass(Context<Pool>& context,
                                 handler,
                                 sycl::read_write };
         sycl::accessor added{ result.new_cand_data, handler, sycl::read_write };
-        sycl::accessor lengths{ result.new_cand_cnt,
+        sycl::accessor tops{ result.new_cand_top,
                                 handler,
                                 sycl::write_only };
         sycl::accessor hits{ result.hits, handler, sycl::write_only };
@@ -85,7 +85,7 @@ void Pass(Context<Pool>& context,
               input.template get_multi_ptr<undecorated>().get() + stack.bottom;
           auto* scratch = added.template get_multi_ptr<undecorated>().get()
                         + tid[0] * depth;
-          CandIdx size = 0;
+          CandPoolState pool;
           const auto ray = rays[stack.ray_idx];
           auto hit = closest[stack.ray_idx];
           const bool valid = ValidRay(ray);
@@ -97,7 +97,7 @@ void Pass(Context<Pool>& context,
           };
           NewCands next{
             { scratch, depth },
-            size
+            pool
           };
           Policy policy(
               {
@@ -120,12 +120,16 @@ void Pass(Context<Pool>& context,
                   IntersectTriangle(
                       ray, node.tri_st + i, vertices_acc, indices_acc, hit);
               } else {
+                if (next.Available() < 2) {
+                  next.Push(candidate);
+                  break;
+                }
                 next.Push({ node.child_st + 1, near });
                 next.Push({ node.child_st, near });
               }
             }
           }
-          lengths[tid] = size;
+          tops[tid] = pool.top;
           hits[tid] = hit;
         };
         if constexpr (PerfCounters) {

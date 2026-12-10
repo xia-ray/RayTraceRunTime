@@ -9,6 +9,7 @@
 #include "bvh/pool/treelet.h"
 #include "bvh/traverse/config.h"
 #include "bvh/traverse/device/policy/fifo.h"
+#include "bvh/traverse/device/policy/full.h"
 #include "bvh/traverse/scheduler/greedy.h"
 #include "bvh/traverse/scheduler/treelet.h"
 #include "bvh/traverse/traverse.h"
@@ -44,7 +45,8 @@ using rtrt::bvh::traverse::Config;
 using rtrt::bvh::traverse::GreedyScheduler;
 using rtrt::bvh::traverse::TreeletScheduler;
 /* Policy */
-using rtrt::bvh::traverse::device::FIFOPolicy;
+using rtrt::bvh::traverse::device::FullPolicy;
+using rtrt::bvh::traverse::device::StackPolicy;
 /* Continuation */
 using rtrt::bvh::traverse::Continuation;
 

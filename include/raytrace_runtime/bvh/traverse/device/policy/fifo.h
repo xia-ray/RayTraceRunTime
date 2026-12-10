@@ -5,9 +5,9 @@
 namespace rtrt::bvh::traverse::device {
 
 // Visit the next stack entry only if its page is resident.
-class FIFOPolicy {
+class StackPolicy {
  public:
-  FIFOPolicy(InputCands input, NewCands added, PageTableView pages) :
+  StackPolicy(InputCands input, NewCands added, PageTableView pages) :
       input_(input),
       added_(added),
       pages_(pages),
@@ -15,7 +15,7 @@ class FIFOPolicy {
   }
 
   std::optional<Visit> Next() {
-    if (added_.count) {
+    if (added_.state.top != kNoCandSlot) {
       const auto slot = Find(pages_, added_.Top().node_idx);
       if (!slot) return {};
       return Visit{ added_.Pop(), *slot };
@@ -33,6 +33,6 @@ class FIFOPolicy {
   CandIdx remaining_;
 };
 
-static_assert(SomePolicy<FIFOPolicy>);
+static_assert(SomePolicy<StackPolicy>);
 
 } // namespace rtrt::bvh::traverse::device

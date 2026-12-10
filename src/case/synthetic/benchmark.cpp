@@ -37,7 +37,7 @@ template <auto PartitionAlg = rtrt::BinnedSAH<12>,
           rtrt::Config Config = {},
           rtrt::bvh::traverse::SomeScheduler<decltype(MakePool(Config))>
               SchedulerT = rtrt::GreedyScheduler,
-          rtrt::bvh::traverse::device::SomePolicy PolicyT = rtrt::FIFOPolicy,
+          rtrt::bvh::traverse::device::SomePolicy PolicyT = rtrt::StackPolicy,
           rtrt::Continuation Continuation = rtrt::Continuation::Stack,
           LoggerConfig Logging = {},
           rtrt::trace::SomeLogger LoggerT = ::Logger<Logging.perfetto_trace,
@@ -69,9 +69,9 @@ constexpr std::size_t kPageSize = 64 * 1024;
 constexpr rtrt::Config kConfig{ .page_size = kPageSize,
                                 .max_page_count = kMemCap / kPageSize };
 constexpr LoggerConfig kLoggerConfig{
-  .perfetto_trace = false,
+  .perfetto_trace = true,
   .perf_counters = true,
-  .traverse = false,
+  .traverse = true,
   .clog = false,
 };
 constexpr std::tuple kCases{
@@ -79,27 +79,52 @@ constexpr std::tuple kCases{
        [](rtrt::Config) { return rtrt::LinearPool<>{}; },
        kConfig,
        rtrt::GreedyScheduler,
-       rtrt::FIFOPolicy,
+       rtrt::StackPolicy,
        rtrt::Continuation::Stack,
-       kLoggerConfig>{ "linear-greedy-stack" },
+       kLoggerConfig>{ "linear-greedy-stack_policy" },
+  Case<rtrt::BinnedSAH<12>,
+       [](rtrt::Config) { return rtrt::LinearPool<>{}; },
+       kConfig,
+       rtrt::GreedyScheduler,
+       rtrt::FullPolicy,
+       rtrt::Continuation::Stack,
+       kLoggerConfig>{ "linear-greedy-full_policy" },
   Case<rtrt::BinnedSAH<12>,
        [](rtrt::Config config) {
          return rtrt::TreeletPool<>{ TreeletCapacity(config) };
        },
        kConfig,
        rtrt::TreeletScheduler,
-       rtrt::FIFOPolicy,
+       rtrt::StackPolicy,
        rtrt::Continuation::Stack,
-       kLoggerConfig>{ "treelet-stack" },
+       kLoggerConfig>{ "treelet-stack_policy" },
+  Case<rtrt::BinnedSAH<12>,
+       [](rtrt::Config config) {
+         return rtrt::TreeletPool<>{ TreeletCapacity(config) };
+       },
+       kConfig,
+       rtrt::TreeletScheduler,
+       rtrt::FullPolicy,
+       rtrt::Continuation::Stack,
+       kLoggerConfig>{ "treelet-full_policy" },
   Case<rtrt::BinnedSAH<12>,
        [](rtrt::Config config) {
          return rtrt::BottomUpTreeletPool<>{ TreeletCapacity(config) };
        },
        kConfig,
        rtrt::TreeletScheduler,
-       rtrt::FIFOPolicy,
+       rtrt::StackPolicy,
        rtrt::Continuation::Stack,
-       kLoggerConfig>{ "bottomup_treelet-stack" },
+       kLoggerConfig>{ "bottomup_treelet-stack_policy" },
+  Case<rtrt::BinnedSAH<12>,
+       [](rtrt::Config config) {
+         return rtrt::BottomUpTreeletPool<>{ TreeletCapacity(config) };
+       },
+       kConfig,
+       rtrt::TreeletScheduler,
+       rtrt::FullPolicy,
+       rtrt::Continuation::Stack,
+       kLoggerConfig>{ "bottomup_treelet-full_policy" },
 };
 
 template <typename Spec>

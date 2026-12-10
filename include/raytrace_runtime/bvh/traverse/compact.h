@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -29,7 +30,7 @@ std::size_t Compact(Context<Pool>& context,
     const auto old_stacks = state.cand_stacks.get_host_access(sycl::read_only);
     const auto visited = output.cand_visited.get_host_access(sycl::read_only);
     const auto added = output.new_cand_data.get_host_access(sycl::read_only);
-    const auto lengths = output.new_cand_cnt.get_host_access(sycl::read_only);
+    const auto tops = output.new_cand_top.get_host_access(sycl::read_only);
     const auto hits = output.hits.get_host_access(sycl::read_only);
     auto closest = context.closest.get_host_access(sycl::read_write);
 
@@ -66,7 +67,11 @@ std::size_t Compact(Context<Pool>& context,
         if (!ran || !visited[j]) push(old_data[j]);
       if constexpr (Mode == Continuation::SplitStack) finish_stack();
       if (ran) {
-        for (CandIdx j = 0; j < lengths[job]; ++j) push(added[job][j]);
+        const auto start = data.size();
+        for (auto j = tops[job]; j != device::kNoCandSlot; j = added[job][j].next)
+          push(added[job][j].Get());
+        // The linked stack is visited from the top. Store it bottom first.
+        std::reverse(data.begin() + start, data.end());
         ++job;
       }
       if constexpr (Mode != Continuation::Frontier) finish_stack();

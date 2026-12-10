@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
   using rtrt::Config;
   using rtrt::Continuation;
   using rtrt::DFSPool;
-  using rtrt::FIFOPolicy;
+  using rtrt::StackPolicy;
   using rtrt::GreedyScheduler;
   using rtrt::Traverse;
   using rtrt::cases::LoadScene;
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
       constexpr Config config{ .page_size = 1024 * 1024, .max_page_count = 4 };
 
       auto start = std::chrono::steady_clock::now();
-      auto hits = Traverse<config, Continuation::SplitStack, FIFOPolicy>(
+      auto hits = Traverse<config, Continuation::SplitStack, StackPolicy>(
           rays, scene, tree, queue, GreedyScheduler{}, logger);
       auto end = std::chrono::steady_clock::now();
       std::cout << std::format("Latency: {:%S}\n", end - start);

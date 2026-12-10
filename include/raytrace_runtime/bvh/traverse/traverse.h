@@ -92,7 +92,7 @@ void LoadPages(Context<Pool>& context, const Dispatch& dispatch) {
 
 template <Config kConfig,
           Continuation Mode = Continuation::Frontier,
-          device::SomePolicy Policy = device::FIFOPolicy,
+          device::SomePolicy Policy = device::StackPolicy,
           typename Scheduler,
           SomePool Pool,
           trace::SomeLogger Logger = trace::NullLogger>
@@ -188,12 +188,13 @@ std::vector<RayIntersection> Traverse(std::span<const Ray> rays,
       stats.total_rays = state.ray_count;
     }
     const auto device_start = now();
-    device::Pass<Policy>(context, dispatch.active, dispatch.resident, stats, pass);
+    device::Pass<Policy>(
+        context, dispatch.active, dispatch.resident, stats, pass);
     const auto traced = now();
     const auto pending = [&] {
       auto step = pass.Step("compact");
-      return Compact<Mode>(context, dispatch.active,
-                           collect_counters ? &stats : nullptr);
+      return Compact<Mode>(
+          context, dispatch.active, collect_counters ? &stats : nullptr);
     }();
     const auto compacted = now();
     context.pass_output.reset();
